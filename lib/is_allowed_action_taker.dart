@@ -11,47 +11,15 @@ library;
 
 import 'dart:async';
 import 'dart:io';
-import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:is_content_id/is_content_id.dart' show ObjectId;
+import 'package:is_driver_release_check/is_driver_release_check.dart'
+    show TakeNonce;
 import 'package:is_logbook_client/is_logbook_client.dart';
 import 'package:is_logbook_format/is_logbook_format.dart'
     show Kind, WriteRefusal;
 import 'package:is_outcome_vocabulary/is_outcome_vocabulary.dart';
-
-/// 128 bits from a cryptographic random source, minted once when a driver
-/// process starts, that tell its takes from those of any other life of the
-/// same pool member. Never a pid, which the system reuses.
-final class TakeNonce {
-  TakeNonce._(this.hex);
-
-  /// A new nonce from [random], by default the platform's secure source.
-  factory TakeNonce.mint({Random? random}) {
-    final source = random ?? Random.secure();
-    return TakeNonce._(
-      [
-        for (var i = 0; i < 16; i++)
-          source.nextInt(256).toRadixString(16).padLeft(2, '0'),
-      ].join(),
-    );
-  }
-
-  /// The nonce [hex] spells, 32 lowercase hex characters; null otherwise.
-  static TakeNonce? parse(String hex) =>
-      RegExp(r'^[0-9a-f]{32}$').hasMatch(hex) ? TakeNonce._(hex) : null;
-
-  final String hex;
-
-  @override
-  bool operator ==(Object other) => other is TakeNonce && other.hex == hex;
-
-  @override
-  int get hashCode => hex.hashCode;
-
-  @override
-  String toString() => hex;
-}
 
 /// An entry to write: its kind and its body, after the logbook's header.
 typedef EntryToWrite = ({Kind kind, Uint8List body});
@@ -201,7 +169,7 @@ final class AllowedActionTaker<A, O> {
     TakeNonce? nonce,
     this.wait = waitFor,
     this.onProblem = writeProblemToStderr,
-  }) : nonce = nonce ?? TakeNonce.mint();
+  }) : nonce = nonce ?? TakeNonce.generate();
 
   final ReadsAndWritesTakeEntries<A, O> entries;
   final SubscribesToEntries subscribe;
