@@ -8,7 +8,8 @@ import 'package:is_content_id/is_content_id.dart' show ObjectId;
 import 'package:is_logbook/is_logbook.dart';
 import 'package:is_logbook/service.dart';
 import 'package:is_logbook_client/is_logbook_client.dart';
-import 'package:is_logbook_format/is_logbook_format.dart' show Kind;
+import 'package:is_logbook_format/is_logbook_format.dart'
+    show Kind, RefusalWithoutDetail, RefusedKindForUser, RefusedWithoutDetail;
 import 'package:is_outcome_vocabulary/is_outcome_vocabulary.dart';
 import 'package:test/test.dart';
 
@@ -268,7 +269,9 @@ void main() {
             await writer.write(kind, body, previous: previous);
             return const Unanswered('lost');
           }
-          return const WriteRefused('expired');
+          return WriteResult.refused(
+            const RefusedWithoutDetail(RefusalWithoutDetail.expired),
+          );
         },
       );
       final d = await record(decisionKind, 'allow web write:post');
@@ -281,7 +284,9 @@ void main() {
       final t = start(
         'web-1',
         write: (kind, body, {previous}) async => kind == takeKind
-            ? const WriteRefused('not-the-slot')
+            ? WriteResult.refused(
+                const RefusedWithoutDetail(RefusalWithoutDetail.notTheSlot),
+              )
             : writer.write(kind, body, previous: previous),
       );
       final d = await record(decisionKind, 'allow web write:post');
@@ -330,7 +335,9 @@ void main() {
         write: (kind, body, {previous}) async {
           if (kind == outcomeKind) {
             outcomes++;
-            return const WriteRefused('kind outcome for user nobody');
+            return WriteResult.refused(
+              RefusedKindForUser.forUid(outcomeKind, 0)!,
+            );
           }
           return writer.write(kind, body, previous: previous);
         },
@@ -340,7 +347,14 @@ void main() {
       await eventually(() async => t.problems.isNotEmpty, 'a problem');
       await settle();
       expect(outcomes, 1);
-      expect(t.problems.single, isA<OutcomeRefused>());
+      expect(
+        t.problems.single,
+        isA<OutcomeRefused>().having(
+          (p) => p.refusal,
+          'refusal',
+          isA<RefusedKindForUser>(),
+        ),
+      );
     });
   });
 
@@ -378,7 +392,9 @@ void main() {
         final t = start(
           'web-1',
           write: (kind, body, {previous}) async => kind == takeKind
-              ? const WriteRefused('not-the-slot')
+              ? WriteResult.refused(
+                  const RefusedWithoutDetail(RefusalWithoutDetail.notTheSlot),
+                )
               : writer.write(kind, body, previous: previous),
         );
         final d = await record(decisionKind, 'allow web write:post');

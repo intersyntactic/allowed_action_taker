@@ -16,7 +16,8 @@ import 'dart:typed_data';
 
 import 'package:is_content_id/is_content_id.dart' show ObjectId;
 import 'package:is_logbook_client/is_logbook_client.dart';
-import 'package:is_logbook_format/is_logbook_format.dart' show Kind;
+import 'package:is_logbook_format/is_logbook_format.dart'
+    show Kind, WriteRefusal;
 import 'package:is_outcome_vocabulary/is_outcome_vocabulary.dart';
 
 /// 128 bits from a cryptographic random source, minted once when a driver
@@ -85,15 +86,15 @@ sealed class TakerProblem {
   const TakerProblem();
 }
 
-/// The logbook refused [take]'s outcome for good; [why] is its answer.
+/// The logbook refused [take]'s outcome for good; [refusal] is its answer.
 final class OutcomeRefused extends TakerProblem {
-  const OutcomeRefused(this.take, this.why);
+  const OutcomeRefused(this.take, this.refusal);
 
   final ObjectId take;
-  final String why;
+  final WriteRefusal refusal;
 
   @override
-  String toString() => 'outcome of take ${take.hex} refused: $why';
+  String toString() => 'outcome of take ${take.hex} refused: ${refusal.why}';
 }
 
 /// Acting on [take] threw [exception]; its outcome says it stopped partway.
@@ -394,8 +395,8 @@ final class AllowedActionTaker<A, O> {
       switch (await write(entry.kind, entry.body, previous: take)) {
         case Written() || AlreadyRecorded() || NotTip():
           return;
-        case WriteRefused(:final why):
-          return onProblem(OutcomeRefused(take, why));
+        case WriteRefused(:final refusal):
+          return onProblem(OutcomeRefused(take, refusal));
         case WriteFailed() || Unanswered():
           if (_closed || _extended.contains(take)) return;
           await wait(delay);
