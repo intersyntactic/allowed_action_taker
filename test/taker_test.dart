@@ -1,0 +1,455 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:is_allowed_action_taker/is_allowed_action_taker.dart';
+import 'package:is_content_id/is_content_id.dart' show ObjectId;
+import 'package:is_logbook/is_logbook.dart';
+import 'package:is_logbook/service.dart';
+import 'package:is_logbook_client/is_logbook_client.dart';
+import 'package:is_logbook_format/is_logbook_format.dart'
+    show Kind, RefusalWithoutDetail, RefusedKindForUser, RefusedWithoutDetail;
+import 'package:is_outcome_vocabulary/is_outcome_vocabulary.dart';
+import 'package:test/test.dart';
+
+Uint8List bytesOf(String s) => utf8.encode(s);
+
+final decisionKind = Kind.parse('decision')!;
+final takeKind = Kind.parse('take')!;
+final outcomeKind = Kind.parse('outcome')!;
+
+/// Bodies for the tests: a decision is `allow <pool> <action>` or
+/// `deny <why>`, an action is `read:<x>` or `write:<x>`, a take is
+/// `<member> <nonce>`, an outcome is its JSON.
+final class TestEntries implements ReadsAndWritesTakeEntries<String, String> {
+  TestEntries(this.member, {this.pool = 'web'});
+
+  final String member;
+  final String pool;
+
+  @override
+  Set<Kind> get kinds => {decisionKind, takeKind, outcomeKind};
+
+  @override
+  String? allowed(Entry entry) {
+    if (entry.kind != decisionKind) return null;
+    return switch (utf8.decode(entry.body).split(' ')) {
+      ['allow', final p, final action] when p == pool => action,
+      _ => null,
+    };
+  }
+
+  @override
+  bool onlyReads(String action) => action.startsWith('read:');
+
+  @override
+  EntryToWrite take(TakeNonce nonce) =>
+      (kind: takeKind, body: bytesOf('$member ${nonce.hex}'));
+
+  @override
+  ({bool byThisMember, TakeNonce nonce})? readTake(Entry entry) {
+    if (entry.kind != takeKind) return null;
+    return switch (utf8.decode(entry.body).split(' ')) {
+      [final who, final hex] when TakeNonce.parse(hex) != null => (
+        byThisMember: who == member,
+        nonce: TakeNonce.parse(hex)!,
+      ),
+      _ => null,
+    };
+  }
+
+  @override
+  EntryToWrite outcome(String action, Outcome<String> outcome) =>
+      (kind: outcomeKind, body: bytesOf(jsonEncode(outcome.toJson((o) => o))));
+}
+
+/// Waits until [check] holds, or fails after five seconds.
+Future<void> eventually(Future<bool> Function() check, String what) async {
+  final until = DateTime.now().add(const Duration(seconds: 5));
+  while (!await check()) {
+    if (DateTime.now().isAfter(until)) fail('never: $what');
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+  }
+}
+
+/// Lets anything due to happen happen, for a test that something doesn't.
+Future<void> settle() =>
+    Future<void>.delayed(const Duration(milliseconds: 300));
+
+Future<void> noWait(Duration _) async {}
+
+/// What one test taker did.
+typedef Started = ({
+  AllowedActionTaker<String, String> taker,
+  List<String> performed,
+  List<TakerProblem> problems,
+});
+
+void main() {
+  final me = Process.runSync('id', ['-un']).stdout.toString().trim();
+  late Directory dir;
+  late LogbookService service;
+  late LogbookWriter writer;
+  late LogbookReader reader;
+  final takers = <AllowedActionTaker<String, String>>[];
+
+  setUp(() async {
+    // Unix socket paths are short (about 104 bytes on macOS).
+    dir = Directory('/tmp').createTempSync('at');
+    service = await LogbookService.start(
+      Logbook.open(Directory('${dir.path}/j')..createSync())!,
+      SenderTable.parse(bytesOf('$me decision take outcome\nreads: $me *\n')),
+      File('${dir.path}/w.sock'),
+      readSocket: File('${dir.path}/r.sock'),
+    );
+    writer = LogbookWriter('${dir.path}/w.sock');
+    reader = LogbookReader('${dir.path}/r.sock');
+  });
+
+  tearDown(() async {
+    for (final t in takers) {
+      await t.close();
+    }
+    takers.clear();
+    await service.close();
+    dir.deleteSync(recursive: true);
+  });
+
+  Future<ObjectId> record(Kind kind, String body, [ObjectId? previous]) async =>
+      switch (await writer.write(kind, bytesOf(body), previous: previous)) {
+        Written(:final entry) => entry,
+        final other => throw StateError('$other'),
+      };
+
+  /// The entries after [start] on its chain, oldest first.
+  Future<List<Entry>> chainAfter(ObjectId start) async {
+    final chain = <Entry>[];
+    var at =
+        await reader.tip(start) ?? (throw StateError('$start is in no chain'));
+    while (at != start) {
+      final entry = (await reader.get(at) as GotEntry).entry;
+      chain.insert(0, entry);
+      at = entry.previous!;
+    }
+    return chain;
+  }
+
+  /// [start]'s chain once it is [length] entries past [start].
+  Future<List<Entry>> chainOf(ObjectId start, int length) async {
+    late List<Entry> chain;
+    await eventually(
+      () async => (chain = await chainAfter(start)).length >= length,
+      '$length entries after ${start.hex}',
+    );
+    return chain;
+  }
+
+  Outcome<String> outcomeOf(Entry entry) =>
+      Outcome.fromJson(jsonDecode(utf8.decode(entry.body)), (json) => '$json');
+
+  Started start(
+    String member, {
+    TakeNonce? nonce,
+    WritesEntry? write,
+    SubscribesToEntries? subscribe,
+    Future<Outcome<String>> Function(String action)? perform,
+  }) {
+    final performed = <String>[];
+    final problems = <TakerProblem>[];
+    final taker = AllowedActionTaker<String, String>(
+      entries: TestEntries(member),
+      subscribe: subscribe ?? reader.subscribe,
+      write: write ?? writer.write,
+      perform: (action) async {
+        performed.add(action);
+        return perform == null ? Ran('did $action') : perform(action);
+      },
+      nonce: nonce,
+      wait: noWait,
+      onProblem: problems.add,
+    );
+    takers.add(taker);
+    unawaited(taker.run());
+    return (taker: taker, performed: performed, problems: problems);
+  }
+
+  group('the nonce', () {
+    test('is 128 bits, and parses back from its hex', () {
+      final n = TakeNonce.mint();
+      expect(n.hex, matches(RegExp(r'^[0-9a-f]{32}$')));
+      expect(TakeNonce.parse(n.hex), n);
+      expect(TakeNonce.mint(), isNot(n));
+      for (final bad in ['', 'A' * 32, '0' * 31, '0' * 33, 'g' * 32]) {
+        expect(TakeNonce.parse(bad), isNull, reason: bad);
+      }
+    });
+  });
+
+  group('a take', () {
+    test('of an allow to its pool: acted on once, outcome after it', () async {
+      final t = start('web-1');
+      final d = await record(decisionKind, 'allow web write:post');
+      final chain = await chainOf(d, 2);
+      expect(t.performed, ['write:post']);
+      expect(chain.map((e) => e.kind), [takeKind, outcomeKind]);
+      expect(utf8.decode(chain[0].body), 'web-1 ${t.taker.nonce.hex}');
+      expect((outcomeOf(chain[1]) as Ran<String>).output, 'did write:post');
+      await settle();
+      expect(t.performed, hasLength(1));
+      expect(t.problems, isEmpty);
+    });
+
+    test('of an allow already in the backlog', () async {
+      final d = await record(decisionKind, 'allow web write:post');
+      final t = start('web-1');
+      await chainOf(d, 2);
+      expect(t.performed, ['write:post']);
+    });
+
+    test(
+      'is not sent for a denial, another pool, or a finished allow',
+      () async {
+        await record(decisionKind, 'deny no');
+        final other = await record(decisionKind, 'allow files write:a');
+        final ended = await record(decisionKind, 'allow web write:b');
+        await record(outcomeKind, 'nothing ran: expired', ended);
+        final t = start('web-1');
+        await settle();
+        expect(t.performed, isEmpty);
+        expect(await chainAfter(other), isEmpty);
+        expect(await chainAfter(ended), hasLength(1));
+      },
+    );
+
+    test('by two members racing: one wins the tip and acts', () async {
+      final a = start('web-1');
+      final b = start('web-2');
+      final d = await record(decisionKind, 'allow web write:post');
+      final chain = await chainOf(d, 2);
+      await settle();
+      expect([...a.performed, ...b.performed], ['write:post']);
+      expect(await chainAfter(d), hasLength(2));
+      expect(chain[1].previous, chain[0].id);
+    });
+
+    test(
+      'whose answer was lost: the retry is a duplicate, acted on once',
+      () async {
+        var lost = 0;
+        final t = start(
+          'web-1',
+          write: (kind, body, {previous}) async {
+            final answer = await writer.write(kind, body, previous: previous);
+            if (kind == takeKind && lost++ == 0) {
+              return const Unanswered('lost');
+            }
+            return answer;
+          },
+        );
+        final d = await record(decisionKind, 'allow web write:post');
+        await chainOf(d, 2);
+        await settle();
+        expect(t.performed, ['write:post']);
+      },
+    );
+
+    test('that landed but whose retry was refused is still acted on: '
+        'the subscription shows it', () async {
+      // The first send lands and its answer is lost; the retry is refused,
+      // as a logbook checking expiry before duplicates would refuse it.
+      var sends = 0;
+      final t = start(
+        'web-1',
+        write: (kind, body, {previous}) async {
+          if (kind != takeKind) {
+            return writer.write(kind, body, previous: previous);
+          }
+          if (sends++ == 0) {
+            await writer.write(kind, body, previous: previous);
+            return const Unanswered('lost');
+          }
+          return WriteResult.refused(
+            const RefusedWithoutDetail(RefusalWithoutDetail.expired),
+          );
+        },
+      );
+      final d = await record(decisionKind, 'allow web write:post');
+      final chain = await chainOf(d, 2);
+      expect(t.performed, ['write:post']);
+      expect(chain.last.kind, outcomeKind);
+    });
+
+    test('refused: nothing is done', () async {
+      final t = start(
+        'web-1',
+        write: (kind, body, {previous}) async => kind == takeKind
+            ? WriteResult.refused(
+                const RefusedWithoutDetail(RefusalWithoutDetail.notTheSlot),
+              )
+            : writer.write(kind, body, previous: previous),
+      );
+      final d = await record(decisionKind, 'allow web write:post');
+      await settle();
+      expect(t.performed, isEmpty);
+      expect(await chainAfter(d), isEmpty);
+    });
+  });
+
+  group('acting', () {
+    test('a throwing driver records that it stopped partway', () async {
+      final t = start(
+        'web-1',
+        perform: (_) async => throw const FileSystemException('disk gone'),
+      );
+      final d = await record(decisionKind, 'allow web write:post');
+      final chain = await chainOf(d, 2);
+      final outcome = outcomeOf(chain[1]) as StoppedPartway<String>;
+      expect(outcome.done, isNull);
+      expect(t.problems.single, isA<ActionFailed>());
+    });
+
+    test('the outcome is retried until the logbook answers', () async {
+      var failures = 0;
+      final t = start(
+        'web-1',
+        write: (kind, body, {previous}) async {
+          if (kind == outcomeKind && failures < 3) {
+            failures++;
+            return const WriteFailed('busy');
+          }
+          return writer.write(kind, body, previous: previous);
+        },
+      );
+      final d = await record(decisionKind, 'allow web write:post');
+      final chain = await chainOf(d, 2);
+      expect(failures, 3);
+      expect(chain.last.kind, outcomeKind);
+      expect(t.performed, hasLength(1));
+    });
+
+    test('an outcome refused for good is reported, not retried', () async {
+      var outcomes = 0;
+      final t = start(
+        'web-1',
+        write: (kind, body, {previous}) async {
+          if (kind == outcomeKind) {
+            outcomes++;
+            return WriteResult.refused(
+              RefusedKindForUser.forUid(outcomeKind, 0)!,
+            );
+          }
+          return writer.write(kind, body, previous: previous);
+        },
+      );
+      final d = await record(decisionKind, 'allow web write:post');
+      await chainOf(d, 1);
+      await eventually(() async => t.problems.isNotEmpty, 'a problem');
+      await settle();
+      expect(outcomes, 1);
+      expect(
+        t.problems.single,
+        isA<OutcomeRefused>().having(
+          (p) => p.refusal,
+          'refusal',
+          isA<RefusedKindForUser>(),
+        ),
+      );
+    });
+  });
+
+  group('the standing duty', () {
+    final earlier = TakeNonce.mint();
+
+    test(
+      'a write an earlier life took: may have run, never acted on',
+      () async {
+        final d = await record(decisionKind, 'allow web write:post');
+        final take = await record(takeKind, 'web-1 ${earlier.hex}', d);
+        final t = start('web-1');
+        final chain = await chainOf(take, 1);
+        final outcome = outcomeOf(chain.single) as StoppedPartway<String>;
+        expect(outcome.done, isNull);
+        await settle();
+        expect(t.performed, isEmpty);
+      },
+    );
+
+    test('a read an earlier life took: read again', () async {
+      final d = await record(decisionKind, 'allow web read:page');
+      final take = await record(takeKind, 'web-1 ${earlier.hex}', d);
+      final t = start('web-1');
+      final chain = await chainOf(take, 1);
+      expect(outcomeOf(chain.single), isA<Ran<String>>());
+      expect(t.performed, ['read:page']);
+    });
+
+    test(
+      'finishes an earlier life\'s take that lands after it started',
+      () async {
+        // This life can't take the allow (its takes are refused), so the
+        // earlier life's take, written afterwards, is what extends it.
+        final t = start(
+          'web-1',
+          write: (kind, body, {previous}) async => kind == takeKind
+              ? WriteResult.refused(
+                  const RefusedWithoutDetail(RefusalWithoutDetail.notTheSlot),
+                )
+              : writer.write(kind, body, previous: previous),
+        );
+        final d = await record(decisionKind, 'allow web write:post');
+        await settle();
+        final take = await record(takeKind, 'web-1 ${earlier.hex}', d);
+        final chain = await chainOf(take, 1);
+        expect(outcomeOf(chain.single), isA<StoppedPartway<String>>());
+        expect(t.performed, isEmpty);
+      },
+    );
+
+    test('leaves alone another member\'s take, and a finished one', () async {
+      final d1 = await record(decisionKind, 'allow web write:a');
+      final other = await record(takeKind, 'web-2 ${earlier.hex}', d1);
+      final d2 = await record(decisionKind, 'allow web write:b');
+      final done = await record(takeKind, 'web-1 ${earlier.hex}', d2);
+      await record(outcomeKind, 'its own outcome', done);
+      final t = start('web-1');
+      await settle();
+      expect(await chainAfter(other), isEmpty);
+      expect(await chainAfter(done), hasLength(1));
+      expect(t.performed, isEmpty);
+    });
+  });
+
+  group('the subscription', () {
+    test('broken, is taken up again from the last entry seen', () async {
+      var subscriptions = 0;
+      final t = start(
+        'web-1',
+        subscribe: ({kinds, from}) {
+          subscriptions++;
+          if (subscriptions == 1) {
+            return Stream<Subscribed>.error(const ReadUnreachable('gone'));
+          }
+          return reader.subscribe(kinds: kinds, from: from);
+        },
+      );
+      final d = await record(decisionKind, 'allow web write:post');
+      await chainOf(d, 2);
+      expect(subscriptions, 2);
+      expect(t.problems.single, isA<ReadInterrupted>());
+    });
+
+    test('refused, ends the taker', () async {
+      final taker = AllowedActionTaker<String, String>(
+        entries: TestEntries('web-1'),
+        subscribe: ({kinds, from}) =>
+            Stream<Subscribed>.error(const ReadRefused('not-granted take')),
+        write: writer.write,
+        perform: (_) async => Ran('never'),
+        wait: noWait,
+        onProblem: (_) {},
+      );
+      await expectLater(taker.run(), throwsA(isA<ReadRefused>()));
+    });
+  });
+}
