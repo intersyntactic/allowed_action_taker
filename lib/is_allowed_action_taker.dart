@@ -1,0 +1,406 @@
+/// Takes the airlock's allowed actions from the logbook for one member of a
+/// driver pool, acts on each at most once per process life, and records its
+/// outcome.
+///
+/// A decision chain runs `allow ─ take ─ outcome`. The airlock writes the
+/// allow; a pool member extends it with a take naming itself and this
+/// process life's [TakeNonce]; the logbook accepts one take per allow (the
+/// tip picks it); only the taker may then write the outcome. One
+/// [AllowedActionTaker] runs for the whole life of a driver process.
+library;
+
+import 'dart:async';
+import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
+
+import 'package:is_content_id/is_content_id.dart' show ObjectId;
+import 'package:is_logbook_client/is_logbook_client.dart';
+import 'package:is_logbook_format/is_logbook_format.dart' show Kind;
+import 'package:is_outcome_vocabulary/is_outcome_vocabulary.dart';
+
+/// 128 bits from a cryptographic random source, minted once when a driver
+/// process starts, that tell its takes from those of any other life of the
+/// same pool member. Never a pid, which the system reuses.
+final class TakeNonce {
+  TakeNonce._(this.hex);
+
+  /// A new nonce from [random], by default the platform's secure source.
+  factory TakeNonce.mint({Random? random}) {
+    final source = random ?? Random.secure();
+    return TakeNonce._(
+      [
+        for (var i = 0; i < 16; i++)
+          source.nextInt(256).toRadixString(16).padLeft(2, '0'),
+      ].join(),
+    );
+  }
+
+  /// The nonce [hex] spells, 32 lowercase hex characters; null otherwise.
+  static TakeNonce? parse(String hex) =>
+      RegExp(r'^[0-9a-f]{32}$').hasMatch(hex) ? TakeNonce._(hex) : null;
+
+  final String hex;
+
+  @override
+  bool operator ==(Object other) => other is TakeNonce && other.hex == hex;
+
+  @override
+  int get hashCode => hex.hashCode;
+
+  @override
+  String toString() => hex;
+}
+
+/// An entry to write: its kind and its body, after the logbook's header.
+typedef EntryToWrite = ({Kind kind, Uint8List body});
+
+/// Reads and writes the airlock's decision, take and outcome entries for one
+/// pool member. Its implementation knows their bodies and who this member
+/// is; the taker knows only what each answer means.
+abstract interface class ReadsAndWritesTakeEntries<A, O> {
+  /// The kinds to subscribe to: decisions, takes and outcomes.
+  Set<Kind> get kinds;
+
+  /// The action [entry] allows this member's pool, or null when [entry] is
+  /// not an allow addressed to it.
+  A? allowed(Entry entry);
+
+  /// Whether [action] only reads, so running it twice changes nothing.
+  bool onlyReads(A action);
+
+  /// This member's take, in the life [nonce] names.
+  EntryToWrite take(TakeNonce nonce);
+
+  /// [entry] read as a take: whether this member sent it, in any life, and
+  /// the nonce of the life that did. Null when [entry] is not a take.
+  ({bool byThisMember, TakeNonce nonce})? readTake(Entry entry);
+
+  /// The entry recording [outcome] of [action].
+  EntryToWrite outcome(A action, Outcome<O> outcome);
+}
+
+/// Something the taker could not do, handed to its `onProblem`.
+sealed class TakerProblem {
+  const TakerProblem();
+}
+
+/// The logbook refused [take]'s outcome for good; [why] is its answer.
+final class OutcomeRefused extends TakerProblem {
+  const OutcomeRefused(this.take, this.why);
+
+  final ObjectId take;
+  final String why;
+
+  @override
+  String toString() => 'outcome of take ${take.hex} refused: $why';
+}
+
+/// Acting on [take] threw [exception]; its outcome says it stopped partway.
+final class ActionFailed extends TakerProblem {
+  const ActionFailed(this.take, this.exception);
+
+  final ObjectId take;
+  final Exception exception;
+
+  @override
+  String toString() => 'acting on take ${take.hex} threw: $exception';
+}
+
+/// An earlier life's [take] extends a decision this member can't read as
+/// an allow to its pool, so the taker can't say what it was.
+final class TakeOfUnknownDecision extends TakerProblem {
+  const TakeOfUnknownDecision(this.take);
+
+  final ObjectId take;
+
+  @override
+  String toString() => 'take ${take.hex} extends no allow this member reads';
+}
+
+/// The subscription ended with [failure]; the taker subscribes again.
+final class ReadInterrupted extends TakerProblem {
+  const ReadInterrupted(this.failure);
+
+  final ReadFailure failure;
+
+  @override
+  String toString() => 'subscription interrupted: $failure';
+}
+
+/// Writes one entry, as [LogbookWriter.write] does.
+typedef WritesEntry = Future<WriteResult> Function(
+  Kind kind,
+  List<int> body, {
+  ObjectId? previous,
+});
+
+/// Subscribes to entries, as [LogbookReader.subscribe] does.
+typedef SubscribesToEntries = Stream<Subscribed> Function({
+  Set<Kind>? kinds,
+  ObjectId? from,
+});
+
+/// Waits [delay], as [Future.delayed] does.
+Future<void> waitFor(Duration delay) => Future<void>.delayed(delay);
+
+/// Writes [problem] to stderr.
+void writeProblemToStderr(TakerProblem problem) =>
+    stderr.writeln('allowed action taker: $problem');
+
+/// The first wait before a retry; each retry doubles it, up to [_longestWait].
+const _firstWait = Duration(seconds: 1);
+const _longestWait = Duration(minutes: 1);
+
+Duration _next(Duration wait) =>
+    wait * 2 > _longestWait ? _longestWait : wait * 2;
+
+/// A take by this member, in any life: the decision it extends, and the
+/// nonce of the life that sent it.
+typedef _Take = ({ObjectId decision, TakeNonce nonce});
+
+/// Takes allowed actions for one pool member, for the life of its process.
+///
+/// Make one per process, and [run] it until the process ends. It
+/// subscribes again by itself when a subscription breaks, so there is never
+/// a reason for a second: a second taker in the same process, with its own
+/// nonce, would finish the first's takes as an earlier life's.
+///
+/// For each allow to its pool that nothing has extended, it sends a take.
+/// A take that lands is acted on once: [perform] runs, then the outcome is
+/// written after the take, retried until the logbook answers. The take is
+/// marked as being acted on before [perform] is called, never after.
+///
+/// What a take's answer means:
+/// - written, or already recorded (the same bytes, so this life's earlier
+///   send landed and its answer was lost): act.
+/// - not the tip: another take or the airlock's outcome came first. Drop it.
+/// - refused: do nothing.
+/// - no answer, or failed: send again after a wait, until the allow is
+///   extended.
+///
+/// The subscription settles every answer that was lost or ambiguous: when a
+/// take with this life's nonce appears and this life hasn't acted on it, it
+/// acts. Only this life can have sent that take, and an accepted take is
+/// always this member's to act on. So the order in which the logbook checks
+/// a retried take never decides whether it runs.
+///
+/// The standing duty, for its whole life: a take by this member from
+/// another life, with nothing after it, is finished. A read is acted on
+/// again; anything else gets `StoppedPartway(done: null)` and is never
+/// acted on. This is safe whether or not that life has ended: the duty
+/// performs only reads, which change nothing, and "it may have run" is true
+/// even if the earlier life finishes and its own outcome loses the tip.
+final class AllowedActionTaker<A, O> {
+  AllowedActionTaker({
+    required this.entries,
+    required this.subscribe,
+    required this.write,
+    required this.perform,
+    TakeNonce? nonce,
+    this.wait = waitFor,
+    this.onProblem = writeProblemToStderr,
+  }) : nonce = nonce ?? TakeNonce.mint();
+
+  final ReadsAndWritesTakeEntries<A, O> entries;
+  final SubscribesToEntries subscribe;
+  final WritesEntry write;
+
+  /// Carries out an allowed action and says what became of it.
+  final Future<Outcome<O>> Function(A action) perform;
+
+  /// This process life's nonce.
+  final TakeNonce nonce;
+
+  final Future<void> Function(Duration delay) wait;
+  final void Function(TakerProblem problem) onProblem;
+
+  /// Allows to this member's pool, by decision.
+  final _allowed = <ObjectId, A>{};
+
+  /// This member's takes, in every life, by take.
+  final _takes = <ObjectId, _Take>{};
+
+  /// Entries that something now extends: an allow taken or ended, a take
+  /// with its outcome.
+  final _extended = <ObjectId>{};
+
+  /// Decisions this life is sending a take for.
+  final _taking = <ObjectId>{};
+
+  /// Takes this life has begun to act on or finish.
+  final _acting = <ObjectId>{};
+
+  /// The last entry seen, to subscribe again from.
+  ObjectId? _last;
+
+  /// Whether the backlog has been read once: until then nothing is taken,
+  /// since a later backlog entry may show it was taken or finished already.
+  var _caughtUp = false;
+
+  var _closed = false;
+  StreamSubscription<Subscribed>? _subscription;
+  Completer<void>? _ended;
+
+  /// Subscribes, takes and finishes until [close]. Throws [ReadRefused]
+  /// when the logbook refuses this member's subscription, which a retry
+  /// would not change; any other [ReadFailure] is reported and the taker
+  /// subscribes again after a wait.
+  Future<void> run() async {
+    var delay = _firstWait;
+    while (!_closed) {
+      final ended = _ended = Completer<void>();
+      _subscription = subscribe(kinds: entries.kinds, from: _last).listen(
+        (item) {
+          delay = _firstWait;
+          switch (item) {
+            case Entry():
+              _see(item);
+            case CaughtUp():
+              _catchUp();
+          }
+        },
+        onError: (Object e) {
+          if (!ended.isCompleted) ended.completeError(e);
+        },
+        onDone: () {
+          if (!ended.isCompleted) ended.complete();
+        },
+        cancelOnError: true,
+      );
+      try {
+        await ended.future;
+      } on ReadRefused {
+        await close();
+        rethrow;
+      } on ReadFailure catch (e) {
+        onProblem(ReadInterrupted(e));
+      }
+      if (_closed) return;
+      await wait(delay);
+      delay = _next(delay);
+    }
+  }
+
+  /// Stops subscribing and stops every retry. An action already being
+  /// performed runs on, and its outcome is tried once; one that doesn't
+  /// land is the next life's to finish, by its standing duty.
+  Future<void> close() async {
+    _closed = true;
+    await _subscription?.cancel();
+    final ended = _ended;
+    if (ended != null && !ended.isCompleted) ended.complete();
+  }
+
+  void _see(Entry entry) {
+    _last = entry.id;
+    if (entry.previous case final previous?) _extended.add(previous);
+    if (entries.allowed(entry) case final action?) {
+      _allowed[entry.id] = action;
+      if (_caughtUp) _consider(entry.id);
+      return;
+    }
+    final take = entries.readTake(entry);
+    final decision = entry.previous;
+    if (take == null || !take.byThisMember || decision == null) return;
+    _takes[entry.id] = (decision: decision, nonce: take.nonce);
+    if (_caughtUp) _considerTake(entry.id);
+  }
+
+  void _catchUp() {
+    _caughtUp = true;
+    _allowed.keys.toList().forEach(_consider);
+    _takes.keys.toList().forEach(_considerTake);
+  }
+
+  /// Takes [decision] when nothing extends it and this life isn't already.
+  void _consider(ObjectId decision) {
+    if (_extended.contains(decision) || !_taking.add(decision)) return;
+    unawaited(_take(decision));
+  }
+
+  Future<void> _take(ObjectId decision) async {
+    final take = entries.take(nonce);
+    var delay = _firstWait;
+    while (!_closed && !_extended.contains(decision)) {
+      switch (await write(take.kind, take.body, previous: decision)) {
+        case Written(:final entry) || AlreadyRecorded(:final entry):
+          return _act(entry, decision);
+        case NotTip() || WriteRefused():
+          return;
+        case WriteFailed() || Unanswered():
+          await wait(delay);
+          delay = _next(delay);
+      }
+    }
+  }
+
+  /// Acts on a take of this member's that nothing extends yet: this life's
+  /// own, or the standing duty for another life's.
+  void _considerTake(ObjectId take) {
+    if (_extended.contains(take)) return;
+    final (:decision, nonce: takenIn) = _takes[take]!;
+    if (takenIn == nonce) {
+      unawaited(_act(take, decision));
+      return;
+    }
+    final action = _allowed[decision];
+    if (action == null) {
+      if (_acting.add(take)) onProblem(TakeOfUnknownDecision(take));
+      return;
+    }
+    if (entries.onlyReads(action)) {
+      unawaited(_act(take, decision));
+    } else if (_acting.add(take)) {
+      unawaited(
+        _record(
+          take,
+          action,
+          const StoppedPartway(
+            why:
+                'the process that took it ended before saying what ran, so '
+                'it may have run',
+            done: null,
+          ),
+        ),
+      );
+    }
+  }
+
+  Future<void> _act(ObjectId take, ObjectId decision) async {
+    // Marked before the effect: whatever answer or entry arrives next, this
+    // life acts on this take once.
+    if (!_acting.add(take)) return;
+    final action = _allowed[decision];
+    if (action == null) return onProblem(TakeOfUnknownDecision(take));
+    Outcome<O> outcome;
+    try {
+      outcome = await perform(action);
+    } on Exception catch (e) {
+      onProblem(ActionFailed(take, e));
+      outcome = StoppedPartway(why: 'the driver threw: $e', done: null);
+    }
+    await _record(take, action, outcome);
+  }
+
+  /// Writes [outcome] after [take], retried until the logbook answers or the
+  /// taker closes. The
+  /// same bytes already recorded is success; not the tip means another
+  /// outcome came first, which is as true.
+  Future<void> _record(ObjectId take, A action, Outcome<O> outcome) async {
+    final entry = entries.outcome(action, outcome);
+    var delay = _firstWait;
+    while (true) {
+      switch (await write(entry.kind, entry.body, previous: take)) {
+        case Written() || AlreadyRecorded() || NotTip():
+          return;
+        case WriteRefused(:final why):
+          return onProblem(OutcomeRefused(take, why));
+        case WriteFailed() || Unanswered():
+          if (_closed || _extended.contains(take)) return;
+          await wait(delay);
+          delay = _next(delay);
+      }
+    }
+  }
+}
