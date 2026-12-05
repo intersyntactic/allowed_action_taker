@@ -97,7 +97,7 @@ void main() {
     // Unix socket paths are short (about 104 bytes on macOS).
     dir = Directory('/tmp').createTempSync('at');
     service = await LogbookService.start(
-      Logbook.open(Directory('${dir.path}/j'))!,
+      Logbook.open(Directory('${dir.path}/j')..createSync())!,
       SenderTable.parse(bytesOf('$me decision take outcome\nreads: $me *\n')),
       File('${dir.path}/w.sock'),
       readSocket: File('${dir.path}/r.sock'),
@@ -124,7 +124,8 @@ void main() {
   /// The entries after [start] on its chain, oldest first.
   Future<List<Entry>> chainAfter(ObjectId start) async {
     final chain = <Entry>[];
-    var at = await reader.tip(start);
+    var at =
+        await reader.tip(start) ?? (throw StateError('$start is in no chain'));
     while (at != start) {
       final entry = (await reader.get(at) as GotEntry).entry;
       chain.insert(0, entry);
