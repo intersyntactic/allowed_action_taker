@@ -5,6 +5,8 @@ import 'dart:typed_data';
 
 import 'package:is_allowed_action_taker/is_allowed_action_taker.dart';
 import 'package:is_content_id/is_content_id.dart' show ObjectId;
+import 'package:is_driver_release_check/is_driver_release_check.dart'
+    show TakeNonce;
 import 'package:is_logbook/is_logbook.dart';
 import 'package:is_logbook/service.dart';
 import 'package:is_logbook_client/is_logbook_client.dart';
@@ -173,18 +175,6 @@ void main() {
     unawaited(taker.run());
     return (taker: taker, performed: performed, problems: problems);
   }
-
-  group('the nonce', () {
-    test('is 128 bits, and parses back from its hex', () {
-      final n = TakeNonce.mint();
-      expect(n.hex, matches(RegExp(r'^[0-9a-f]{32}$')));
-      expect(TakeNonce.parse(n.hex), n);
-      expect(TakeNonce.mint(), isNot(n));
-      for (final bad in ['', 'A' * 32, '0' * 31, '0' * 33, 'g' * 32]) {
-        expect(TakeNonce.parse(bad), isNull, reason: bad);
-      }
-    });
-  });
 
   group('a take', () {
     test('of an allow to its pool: acted on once, outcome after it', () async {
@@ -359,7 +349,7 @@ void main() {
   });
 
   group('the standing duty', () {
-    final earlier = TakeNonce.mint();
+    final earlier = TakeNonce.generate();
 
     test(
       'a write an earlier life took: may have run, never acted on',
