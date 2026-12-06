@@ -3,7 +3,7 @@ description: >-
   Takes the airlock's allowed actions from the logbook for one driver pool
   member, acts on each at most once per process life, and records the
   outcome.
-version: 0.1.0-dev
+version: 0.1.0
 repository: https://github.com/intersyntactic/allowed_action_taker
 
 environment:
