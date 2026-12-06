@@ -28,15 +28,28 @@ final taker = AllowedActionTaker<WebAction, WebResponses>(
   write: writer.write,          // a LogbookWriter
   perform: carryOut,            // runs the approved action
 );
-await taker.run();              // throws ReadRefused if the logbook won't
-                                // let this member read; exit and restart
+await taker.run();              // throws ServingRefused or ReadRefused if
+                                // the logbook won't let this member serve
+                                // or read; exit and restart
 ```
 
-`ReadsAndWritesTakeEntries` is where the airlock's bodies live: which
-decisions are allows to this member's pool, what this member's take says,
-whether a take is this member's, whether an action only reads, and how an
-outcome is written. It decides who "this member" is (its unit); the taker
-only ever compares nonces.
+`ReadsAndWritesTakeEntries` is where the airlock's bodies live: the entry
+saying this run serves the pool, which decisions are allows to this
+member's pool, what this member's take says, whether a take is this
+member's, whether an action only reads, and how an outcome is written. It
+decides who "this member" is (its unit); the taker only ever compares
+nonces. Each driver writes its own, from is_airlock_api's types.
+
+## Serving
+
+`run` first writes the implementation's `serving` entry, as a root, then
+subscribes. It's written once per run, not again when a subscription
+reopens. Written, or already recorded: subscribe. No answer, or failed:
+reported as `ServingUnanswered`, sent again with backoff, and nothing is
+taken meanwhile. Refused: `run` throws `ServingRefused`, and the process
+should exit. The serving body carries the unit's run (systemd's
+`INVOCATION_ID`), which a driver reads as one of its start checks; it is
+not the take nonce.
 
 ## What it does with each answer
 
@@ -86,6 +99,6 @@ the earlier life finishes and its own outcome loses the tip.
 
 ## Status
 
-The bodies of decisions and takes come from is_airlock_api, which doesn't
-have them yet. Until it does, this package is the part that doesn't depend
-on them, tested against a real is_logbook service with test bodies.
+This package never depends on is_airlock_api: the bodies live in each
+driver's `ReadsAndWritesTakeEntries`. It is tested against a real
+is_logbook service with test bodies.
