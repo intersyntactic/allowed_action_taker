@@ -646,6 +646,37 @@ void main() {
   });
 
   group('closing', () {
+    test(
+      'does not throw when the serving write it waits for is refused',
+      () async {
+        var servingSent = false;
+        final answer = Completer<void>();
+        final taker = AllowedActionTaker<String, String>(
+          entries: TestEntries('web-1'),
+          subscribe: reader.subscribe,
+          write: (kind, body, {previous}) async {
+            servingSent = true;
+            await answer.future;
+            return WriteResult.refused(
+              RefusedKindForUser.forUid(servingKind, 0)!,
+            );
+          },
+          perform: (_) async => Ran('never'),
+          wait: noWait,
+          onProblem: (_) {},
+        );
+        final running = expectLater(
+          taker.run(),
+          throwsA(isA<ServingRefused>()),
+        );
+        await eventually(() async => servingSent, 'the serving entry sent');
+        final closing = taker.close();
+        answer.complete();
+        await expectLater(closing, completes);
+        await running;
+      },
+    );
+
     test('waits for a serving write still unanswered', () async {
       var servingSent = false;
       final answer = Completer<void>();

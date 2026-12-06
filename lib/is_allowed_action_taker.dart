@@ -332,13 +332,20 @@ final class AllowedActionTaker<A, O> {
   /// outcome is tried once; one that doesn't land is the next life's to
   /// finish, by its standing duty. A take that lands after this is called
   /// is not acted on: it too is the next life's. A process that exits on a
-  /// signal awaits this before it exits.
+  /// signal awaits this before it exits. It never throws: a failure in
+  /// flight is reported where it happened ([run] throws it, or the process
+  /// ends on it).
   Future<void> close() async {
     _stop();
     await _subscription?.cancel();
     final ended = _ended;
     if (ended != null && !ended.isCompleted) ended.complete();
-    await Future.wait(_inFlight.toList());
+    while (_inFlight.isNotEmpty) {
+      await Future.wait([
+        for (final work in _inFlight.toList())
+          work.then<void>((_) {}, onError: (Object _) {}),
+      ]);
+    }
   }
 
   /// Marks the taker closed and ends every wait between retries.
