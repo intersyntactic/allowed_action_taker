@@ -1,8 +1,8 @@
 name: is_allowed_action_taker
 description: >-
-  Takes the airlock's allowed actions from the logbook for one member of a
-  driver pool, acts on each at most once per process life, and records its
-  outcome, finishing what an earlier life of the same member left open.
+  Takes the airlock's allowed actions from the logbook for one driver pool
+  member, acts on each at most once per process life, and records the
+  outcome.
 version: 0.1.0-dev
 repository: https://github.com/intersyntactic/allowed_action_taker
 
