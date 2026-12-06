@@ -214,6 +214,19 @@ void main() {
       expect(await chainAfter(ended), hasLength(1));
     });
 
+    test(
+      'of two allows in one life: each its own take, each acted on',
+      () async {
+        final t = start('web-1');
+        final first = await record(decisionKind, 'allow web write:a');
+        final second = await record(decisionKind, 'allow web write:b');
+        final a = await chainOf(first, 2);
+        final b = await chainOf(second, 2);
+        expect(t.performed, unorderedEquals(['write:a', 'write:b']));
+        expect(a.first.id, isNot(b.first.id));
+      },
+    );
+
     test('by two members racing: one wins the tip and acts', () async {
       final a = start('web-1');
       final b = start('web-2');
@@ -540,20 +553,30 @@ void main() {
 
   group('the subscription', () {
     test('broken, is taken up again from the last entry seen', () async {
+      final seen = await record(decisionKind, 'allow files write:a');
+      final seenEntry = (await reader.get(seen) as GotEntry).entry;
       var subscriptions = 0;
+      ObjectId? resumedFrom;
       final t = start(
         'web-1',
         subscribe: ({kinds, from}) {
           subscriptions++;
           if (subscriptions == 1) {
-            return Stream<Subscribed>.error(const ReadUnreachable('gone'));
+            // Delivers one entry, then breaks.
+            final first = StreamController<Subscribed>()
+              ..add(seenEntry)
+              ..addError(const ReadUnreachable('gone'));
+            unawaited(first.close());
+            return first.stream;
           }
+          resumedFrom = from;
           return reader.subscribe(kinds: kinds, from: from);
         },
       );
       final d = await record(decisionKind, 'allow web write:post');
       await chainOf(d, 2);
       expect(subscriptions, 2);
+      expect(resumedFrom, seen);
       expect(t.problems.single, isA<ReadInterrupted>());
     });
 
@@ -623,6 +646,28 @@ void main() {
   });
 
   group('closing', () {
+    test('waits for a serving write still unanswered', () async {
+      var servingSent = false;
+      final answer = Completer<void>();
+      final t = start(
+        'web-1',
+        write: (kind, body, {previous}) async {
+          if (kind == servingKind) {
+            servingSent = true;
+            await answer.future;
+          }
+          return writer.write(kind, body, previous: previous);
+        },
+      );
+      await eventually(() async => servingSent, 'the serving entry sent');
+      var closed = false;
+      final closing = t.taker.close().then((_) => closed = true);
+      await settle();
+      expect(closed, isFalse);
+      answer.complete();
+      await closing;
+    });
+
     test('waits for an action in flight and its outcome', () async {
       final started = Completer<void>();
       final release = Completer<void>();

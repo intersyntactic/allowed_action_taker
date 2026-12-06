@@ -29,8 +29,9 @@ typedef EntryToWrite = ({Kind kind, Uint8List body});
 /// is; the taker knows only what each answer means.
 ///
 /// An [Exception] from [allowed] or [readTake] is reported as
-/// [EntryUnreadable] and the entry is skipped. [serving], [take] and
-/// [outcome] build what this member writes and must not throw.
+/// [EntryUnreadable] and the entry is skipped. [onlyReads] judges an
+/// action [allowed] already returned, and [serving], [take] and [outcome]
+/// build what this member writes: these must not throw.
 abstract interface class ReadsAndWritesTakeEntries<A, O> {
   /// The root entry saying this member's pool is served by this run of its
   /// unit. The taker writes it once, before it subscribes.
@@ -139,7 +140,8 @@ final class ReadInterrupted extends TakerProblem {
   String toString() => 'subscription interrupted: $failure';
 }
 
-/// Writes one entry, as [LogbookWriter.write] does.
+/// Writes one entry, as [LogbookWriter.write] does: a failure is answered
+/// as [WriteFailed] or [Unanswered], never thrown.
 typedef WritesEntry = Future<WriteResult> Function(
   Kind kind,
   List<int> body, {
@@ -281,7 +283,14 @@ final class AllowedActionTaker<A, O> {
   /// which a retry would not change; any other [ReadFailure] is reported
   /// and the taker subscribes again after a wait.
   Future<void> run() async {
-    if (!await _serve()) return;
+    // In flight like any write, so close waits for it.
+    final serving = _serve();
+    _inFlight.add(serving);
+    try {
+      if (!await serving) return;
+    } finally {
+      _inFlight.remove(serving);
+    }
     var delay = _firstWait;
     while (!_closed) {
       final ended = _ended = Completer<void>();
@@ -325,12 +334,17 @@ final class AllowedActionTaker<A, O> {
   /// is not acted on: it too is the next life's. A process that exits on a
   /// signal awaits this before it exits.
   Future<void> close() async {
-    _closed = true;
-    if (!_closing.isCompleted) _closing.complete();
+    _stop();
     await _subscription?.cancel();
     final ended = _ended;
     if (ended != null && !ended.isCompleted) ended.complete();
     await Future.wait(_inFlight.toList());
+  }
+
+  /// Marks the taker closed and ends every wait between retries.
+  void _stop() {
+    _closed = true;
+    if (!_closing.isCompleted) _closing.complete();
   }
 
   /// Writes the serving entry as a root, retried until the logbook answers.
@@ -343,7 +357,9 @@ final class AllowedActionTaker<A, O> {
         case Written() || AlreadyRecorded():
           return true;
         case WriteRefused(:final refusal):
-          await close();
+          // Not close(): it waits for in-flight work, which includes this.
+          // Nothing else has started yet.
+          _stop();
           throw ServingRefused(refusal);
         case NotTip(:final tip):
           throw StateError(
