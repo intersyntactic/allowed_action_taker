@@ -28,6 +28,10 @@ typedef EntryToWrite = ({Kind kind, Uint8List body});
 /// pool member. Its implementation knows their bodies and who this member
 /// is; the taker knows only what each answer means.
 abstract interface class ReadsAndWritesTakeEntries<A, O> {
+  /// The root entry saying this member's pool is served by this run of its
+  /// unit. The taker writes it once, before it subscribes.
+  EntryToWrite get serving;
+
   /// The kinds to subscribe to: decisions, takes and outcomes.
   Set<Kind> get kinds;
 
@@ -87,6 +91,28 @@ final class TakeOfUnknownDecision extends TakerProblem {
   String toString() => 'take ${take.hex} extends no allow this member reads';
 }
 
+/// The serving entry got no answer, or failed for [why]; the taker sends it
+/// again after a wait, and takes nothing until it lands.
+final class ServingUnanswered extends TakerProblem {
+  const ServingUnanswered(this.why);
+
+  final String why;
+
+  @override
+  String toString() => 'serving entry not answered: $why';
+}
+
+/// The logbook refused this member's serving entry for good; [refusal] is
+/// its answer. Thrown by [AllowedActionTaker.run]: the process should exit.
+final class ServingRefused implements Exception {
+  const ServingRefused(this.refusal);
+
+  final WriteRefusal refusal;
+
+  @override
+  String toString() => 'serving entry refused: ${refusal.why}';
+}
+
 /// The subscription ended with [failure]; the taker subscribes again.
 final class ReadInterrupted extends TakerProblem {
   const ReadInterrupted(this.failure);
@@ -130,8 +156,9 @@ typedef _Take = ({ObjectId decision, TakeNonce nonce});
 
 /// Takes allowed actions for one pool member, for the life of its process.
 ///
-/// Make one per process, and [run] it until the process ends. It
-/// subscribes again by itself when a subscription breaks, so there is never
+/// Make one per process, and [run] it until the process ends. It writes
+/// the pool's serving entry once, before it first subscribes, and takes
+/// nothing until that lands. It subscribes again by itself when a subscription breaks, so there is never
 /// a reason for a second: a second taker in the same process, with its own
 /// nonce, would finish the first's takes as an earlier life's.
 ///
@@ -211,11 +238,13 @@ final class AllowedActionTaker<A, O> {
   StreamSubscription<Subscribed>? _subscription;
   Completer<void>? _ended;
 
-  /// Subscribes, takes and finishes until [close]. Throws [ReadRefused]
-  /// when the logbook refuses this member's subscription, which a retry
-  /// would not change; any other [ReadFailure] is reported and the taker
-  /// subscribes again after a wait.
+  /// Writes the serving entry, then subscribes, takes and finishes until
+  /// [close]. Throws [ServingRefused] when the logbook refuses the serving
+  /// entry, and [ReadRefused] when it refuses this member's subscription,
+  /// which a retry would not change; any other [ReadFailure] is reported
+  /// and the taker subscribes again after a wait.
   Future<void> run() async {
+    if (!await _serve()) return;
     var delay = _firstWait;
     while (!_closed) {
       final ended = _ended = Completer<void>();
@@ -259,6 +288,31 @@ final class AllowedActionTaker<A, O> {
     await _subscription?.cancel();
     final ended = _ended;
     if (ended != null && !ended.isCompleted) ended.complete();
+  }
+
+  /// Writes the serving entry as a root, retried until the logbook answers.
+  /// False when the taker closed first.
+  Future<bool> _serve() async {
+    final serving = entries.serving;
+    var delay = _firstWait;
+    while (!_closed) {
+      switch (await write(serving.kind, serving.body)) {
+        case Written() || AlreadyRecorded():
+          return true;
+        case WriteRefused(:final refusal):
+          await close();
+          throw ServingRefused(refusal);
+        case NotTip(:final tip):
+          throw StateError(
+            'the logbook answered not-the-tip (${tip.hex}) to a root entry',
+          );
+        case WriteFailed(:final why) || Unanswered(:final why):
+          onProblem(ServingUnanswered(why));
+          await wait(delay);
+          delay = _next(delay);
+      }
+    }
+    return false;
   }
 
   void _see(Entry entry) {

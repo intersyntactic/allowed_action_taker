@@ -20,15 +20,20 @@ Uint8List bytesOf(String s) => utf8.encode(s);
 final decisionKind = Kind.parse('decision')!;
 final takeKind = Kind.parse('take')!;
 final outcomeKind = Kind.parse('outcome')!;
+final servingKind = Kind.parse('serving')!;
 
 /// Bodies for the tests: a decision is `allow <pool> <action>` or
 /// `deny <why>`, an action is `read:<x>` or `write:<x>`, a take is
-/// `<member> <nonce>`, an outcome is its JSON.
+/// `<member> <nonce>`, an outcome is its JSON, serving is `serving <pool> <member>`.
 final class TestEntries implements ReadsAndWritesTakeEntries<String, String> {
   TestEntries(this.member, {this.pool = 'web'});
 
   final String member;
   final String pool;
+
+  @override
+  EntryToWrite get serving =>
+      (kind: servingKind, body: bytesOf('serving $pool $member'));
 
   @override
   Set<Kind> get kinds => {decisionKind, takeKind, outcomeKind};
@@ -101,7 +106,9 @@ void main() {
     dir = Directory('/tmp').createTempSync('at');
     service = await LogbookService.start(
       Logbook.open(Directory('${dir.path}/j')..createSync())!,
-      SenderTable.parse(bytesOf('$me decision take outcome\nreads: $me *\n')),
+      SenderTable.parse(
+        bytesOf('$me decision take outcome serving\nreads: $me *\n'),
+      ),
       File('${dir.path}/w.sock'),
       readSocket: File('${dir.path}/r.sock'),
     );
@@ -407,6 +414,132 @@ void main() {
       expect(await chainAfter(other), isEmpty);
       expect(await chainAfter(done), hasLength(1));
       expect(t.performed, isEmpty);
+    });
+  });
+
+  group('serving', () {
+    /// Every serving entry in the logbook, as their bodies.
+    Future<List<String>> servingEntries() async {
+      final seen = <String>[];
+      await for (final item in reader.subscribe(kinds: {servingKind})) {
+        if (item is CaughtUp) break;
+        if (item case Entry(:final body, :final previous)) {
+          expect(previous, isNull, reason: 'serving is a root entry');
+          seen.add(utf8.decode(body));
+        }
+      }
+      return seen;
+    }
+
+    test('is written as a root before the taker subscribes', () async {
+      var servingLanded = false;
+      var servingBeforeSubscribe = false;
+      start(
+        'web-1',
+        write: (kind, body, {previous}) async {
+          final result = await writer.write(kind, body, previous: previous);
+          if (kind == servingKind) servingLanded = true;
+          return result;
+        },
+        subscribe: ({kinds, from}) {
+          servingBeforeSubscribe = servingLanded;
+          return reader.subscribe(kinds: kinds, from: from);
+        },
+      );
+      final d = await record(decisionKind, 'allow web write:post');
+      await chainOf(d, 2);
+      expect(servingBeforeSubscribe, isTrue);
+      expect(await servingEntries(), ['serving web web-1']);
+    });
+
+    test('is written once, not again when the subscription reopens', () async {
+      var servings = 0;
+      var subscriptions = 0;
+      start(
+        'web-1',
+        write: (kind, body, {previous}) {
+          if (kind == servingKind) servings++;
+          return writer.write(kind, body, previous: previous);
+        },
+        subscribe: ({kinds, from}) {
+          subscriptions++;
+          if (subscriptions == 1) {
+            return Stream<Subscribed>.error(const ReadUnreachable('gone'));
+          }
+          return reader.subscribe(kinds: kinds, from: from);
+        },
+      );
+      final d = await record(decisionKind, 'allow web write:post');
+      await chainOf(d, 2);
+      expect(subscriptions, 2);
+      expect(servings, 1);
+    });
+
+    test('already recorded by this run: the taker goes on', () async {
+      await record(servingKind, 'serving web web-1');
+      final t = start('web-1');
+      final d = await record(decisionKind, 'allow web write:post');
+      await chainOf(d, 2);
+      expect(t.performed, ['write:post']);
+      expect(await servingEntries(), ['serving web web-1']);
+    });
+
+    test(
+      'unanswered: sent again, and nothing is taken until it lands',
+      () async {
+        var failures = 0;
+        final landed = Completer<void>();
+        final t = start(
+          'web-1',
+          write: (kind, body, {previous}) async {
+            if (kind == servingKind) {
+              if (failures < 3) {
+                failures++;
+                return const Unanswered('no reply');
+              }
+              await landed.future;
+            }
+            return writer.write(kind, body, previous: previous);
+          },
+        );
+        final d = await record(decisionKind, 'allow web write:post');
+        await eventually(() async => failures == 3, 'three failed sends');
+        await settle();
+        expect(t.performed, isEmpty);
+        expect(await chainAfter(d), isEmpty);
+        landed.complete();
+        await chainOf(d, 2);
+        expect(t.performed, ['write:post']);
+        expect(t.problems, everyElement(isA<ServingUnanswered>()));
+        expect(t.problems, hasLength(3));
+      },
+    );
+
+    test('refused: run throws, and the taker never subscribes', () async {
+      var subscribed = false;
+      final taker = AllowedActionTaker<String, String>(
+        entries: TestEntries('web-1'),
+        subscribe: ({kinds, from}) {
+          subscribed = true;
+          return reader.subscribe(kinds: kinds, from: from);
+        },
+        write: (kind, body, {previous}) async =>
+            WriteResult.refused(RefusedKindForUser.forUid(servingKind, 0)!),
+        perform: (_) async => Ran('never'),
+        wait: noWait,
+        onProblem: (_) {},
+      );
+      await expectLater(
+        taker.run(),
+        throwsA(
+          isA<ServingRefused>().having(
+            (e) => e.refusal,
+            'refusal',
+            isA<RefusedKindForUser>(),
+          ),
+        ),
+      );
+      expect(subscribed, isFalse);
     });
   });
 
