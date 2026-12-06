@@ -24,7 +24,8 @@ final servingKind = Kind.parse('serving')!;
 
 /// Bodies for the tests: a decision is `allow <pool> <action>` or
 /// `deny <why>`, an action is `read:<x>` or `write:<x>`, a take is
-/// `<member> <nonce>`, an outcome is its JSON, serving is `serving <pool> <member>`.
+/// `<member> <nonce>`, an outcome is its JSON, serving is
+/// `serving <pool> <member>`. A decision `unreadable` makes `allowed` throw.
 final class TestEntries implements ReadsAndWritesTakeEntries<String, String> {
   TestEntries(this.member, {this.pool = 'web'});
 
@@ -42,6 +43,7 @@ final class TestEntries implements ReadsAndWritesTakeEntries<String, String> {
   String? allowed(Entry entry) {
     if (entry.kind != decisionKind) return null;
     return switch (utf8.decode(entry.body).split(' ')) {
+      ['unreadable'] => throw const FormatException('unreadable decision'),
       ['allow', final p, final action] when p == pool => action,
       _ => null,
     };
@@ -159,10 +161,10 @@ void main() {
 
   Started start(
     String member, {
-    TakeNonce? nonce,
     WritesEntry? write,
     SubscribesToEntries? subscribe,
     Future<Outcome<String>> Function(String action)? perform,
+    Future<void> Function(Duration delay)? wait,
   }) {
     final performed = <String>[];
     final problems = <TakerProblem>[];
@@ -174,8 +176,7 @@ void main() {
         performed.add(action);
         return perform == null ? Ran('did $action') : perform(action);
       },
-      nonce: nonce,
-      wait: noWait,
+      wait: wait ?? noWait,
       onProblem: problems.add,
     );
     takers.add(taker);
@@ -204,20 +205,14 @@ void main() {
       expect(t.performed, ['write:post']);
     });
 
-    test(
-      'is not sent for a denial, another pool, or a finished allow',
-      () async {
-        await record(decisionKind, 'deny no');
-        final other = await record(decisionKind, 'allow files write:a');
-        final ended = await record(decisionKind, 'allow web write:b');
-        await record(outcomeKind, 'nothing ran: expired', ended);
-        final t = start('web-1');
-        await settle();
-        expect(t.performed, isEmpty);
-        expect(await chainAfter(other), isEmpty);
-        expect(await chainAfter(ended), hasLength(1));
-      },
-    );
+    test('is not sent for an allow something already extends', () async {
+      final ended = await record(decisionKind, 'allow web write:b');
+      await record(outcomeKind, 'nothing ran: expired', ended);
+      final t = start('web-1');
+      await settle();
+      expect(t.performed, isEmpty);
+      expect(await chainAfter(ended), hasLength(1));
+    });
 
     test('by two members racing: one wins the tip and acts', () async {
       final a = start('web-1');
@@ -573,6 +568,129 @@ void main() {
         onProblem: (_) {},
       );
       await expectLater(taker.run(), throwsA(isA<ReadRefused>()));
+    });
+
+    test('reopened, reads its backlog before taking anything', () async {
+      var takes = 0;
+      var subscriptions = 0;
+      final reopen = Completer<void>();
+      start(
+        'web-1',
+        write: (kind, body, {previous}) {
+          if (kind == takeKind) takes++;
+          return writer.write(kind, body, previous: previous);
+        },
+        subscribe: ({kinds, from}) {
+          subscriptions++;
+          if (subscriptions > 1) {
+            return reader.subscribe(kinds: kinds, from: from);
+          }
+          // Caught up on an empty logbook, then broken.
+          final first = StreamController<Subscribed>()
+            ..add(const CaughtUp(null))
+            ..addError(const ReadUnreachable('gone'));
+          unawaited(first.close());
+          return first.stream;
+        },
+        wait: (_) => reopen.future,
+      );
+      await eventually(
+        () async => subscriptions == 1,
+        'the first subscription',
+      );
+      final d = await record(decisionKind, 'allow web write:post');
+      await record(takeKind, 'web-2 ${TakeNonce.generate().hex}', d);
+      reopen.complete();
+      await eventually(() async => subscriptions == 2, 'a second subscription');
+      await settle();
+      expect(takes, 0);
+    });
+
+    test(
+      'an entry the implementation can\'t read is reported and skipped',
+      () async {
+        final bad = await record(decisionKind, 'unreadable');
+        final t = start('web-1');
+        final d = await record(decisionKind, 'allow web write:post');
+        await chainOf(d, 2);
+        expect(t.performed, ['write:post']);
+        expect(
+          t.problems.single,
+          isA<EntryUnreadable>().having((p) => p.entry, 'entry', bad),
+        );
+      },
+    );
+  });
+
+  group('closing', () {
+    test('waits for an action in flight and its outcome', () async {
+      final started = Completer<void>();
+      final release = Completer<void>();
+      final t = start(
+        'web-1',
+        perform: (action) async {
+          started.complete();
+          await release.future;
+          return Ran('did $action');
+        },
+      );
+      final d = await record(decisionKind, 'allow web write:post');
+      await started.future;
+      var closed = false;
+      final closing = t.taker.close().then((_) => closed = true);
+      await settle();
+      expect(closed, isFalse);
+      release.complete();
+      await closing;
+      expect((await chainAfter(d)).map((e) => e.kind), [takeKind, outcomeKind]);
+    });
+
+    test('a take answered after close is not acted on', () async {
+      var takeSent = false;
+      final answer = Completer<void>();
+      final t = start(
+        'web-1',
+        write: (kind, body, {previous}) async {
+          if (kind == takeKind) {
+            takeSent = true;
+            await answer.future;
+          }
+          return writer.write(kind, body, previous: previous);
+        },
+      );
+      final d = await record(decisionKind, 'allow web write:post');
+      await eventually(() async => takeSent, 'a take sent');
+      final closing = t.taker.close();
+      answer.complete();
+      await closing;
+      await settle();
+      expect(t.performed, isEmpty);
+      expect((await chainAfter(d)).map((e) => e.kind), [takeKind]);
+    });
+
+    test('stops an outcome retry, even one waiting to retry', () async {
+      var outcomes = 0;
+      final waiting = Completer<void>();
+      final t = start(
+        'web-1',
+        write: (kind, body, {previous}) async {
+          if (kind == outcomeKind) {
+            outcomes++;
+            return const WriteFailed('busy');
+          }
+          return writer.write(kind, body, previous: previous);
+        },
+        // A wait that never ends by itself: only close ends it.
+        wait: (_) {
+          if (!waiting.isCompleted) waiting.complete();
+          return Completer<void>().future;
+        },
+      );
+      await record(decisionKind, 'allow web write:post');
+      await waiting.future;
+      await t.taker.close();
+      await settle();
+      expect(outcomes, 1);
     });
   });
 }

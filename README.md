@@ -31,7 +31,20 @@ final taker = AllowedActionTaker<WebAction, WebResponses>(
 await taker.run();              // throws ServingRefused or ReadRefused if
                                 // the logbook won't let this member serve
                                 // or read; exit and restart
+
+// On SIGTERM: let what's in flight finish, then exit.
+await taker.close();
+exit(0);
 ```
+
+## Closing
+
+`close` stops subscribing and every retry, including one waiting between
+attempts, and completes only once nothing is in flight: an action already
+being performed runs on, and its outcome is tried once. A take that lands
+after `close` is not acted on. What doesn't finish is the next life's, by
+its standing duty. A driver awaits `close` before it exits, or the action
+and its outcome die with the process.
 
 `ReadsAndWritesTakeEntries` is where the airlock's bodies live: the entry
 saying this run serves the pool, which decisions are allows to this
@@ -39,6 +52,17 @@ member's pool, what this member's take says, whether a take is this
 member's, whether an action only reads, and how an outcome is written. It
 decides who "this member" is (its unit); the taker only ever compares
 nonces. Each driver writes its own, from is_airlock_api's types.
+
+An `Exception` from `allowed` or `readTake` is reported as `EntryUnreadable`
+and the entry skipped, so an allow it can't read is never taken, and one bad
+entry can't end the process on every restart. `serving`, `take` and
+`outcome` must not throw.
+
+The nonce is made by the taker and can't be passed in: a take carrying it is
+acted on, so a reused nonce would act on another life's take.
+
+After every reconnect the taker reads the backlog before it takes or
+finishes anything, as it does at start.
 
 ## Serving
 
@@ -80,7 +104,8 @@ arrives is taken and performed at once. A driver that needs a limit applies
 it inside `perform`.
 
 Outcome writes are retried with backoff (one second, doubling, at most a
-minute) until the logbook answers. Already recorded counts as success; not
+minute) until the logbook answers, the outcome appears, or the taker
+closes. Already recorded counts as success; not
 the tip means another outcome came first, which is as true; a refusal is
 reported to `onProblem` and not retried.
 

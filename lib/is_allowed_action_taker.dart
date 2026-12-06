@@ -27,6 +27,10 @@ typedef EntryToWrite = ({Kind kind, Uint8List body});
 /// Reads and writes the airlock's decision, take and outcome entries for one
 /// pool member. Its implementation knows their bodies and who this member
 /// is; the taker knows only what each answer means.
+///
+/// An [Exception] from [allowed] or [readTake] is reported as
+/// [EntryUnreadable] and the entry is skipped. [serving], [take] and
+/// [outcome] build what this member writes and must not throw.
 abstract interface class ReadsAndWritesTakeEntries<A, O> {
   /// The root entry saying this member's pool is served by this run of its
   /// unit. The taker writes it once, before it subscribes.
@@ -89,6 +93,18 @@ final class TakeOfUnknownDecision extends TakerProblem {
 
   @override
   String toString() => 'take ${take.hex} extends no allow this member reads';
+}
+
+/// The implementation threw [exception] reading [entry]; the taker skips
+/// it, so an allow it can't read is never taken.
+final class EntryUnreadable extends TakerProblem {
+  const EntryUnreadable(this.entry, this.exception);
+
+  final ObjectId entry;
+  final Exception exception;
+
+  @override
+  String toString() => 'entry ${entry.hex} unreadable: $exception';
 }
 
 /// The serving entry got no answer, or failed for [why]; the taker sends it
@@ -158,9 +174,10 @@ typedef _Take = ({ObjectId decision, TakeNonce nonce});
 ///
 /// Make one per process, and [run] it until the process ends. It writes
 /// the pool's serving entry once, before it first subscribes, and takes
-/// nothing until that lands. It subscribes again by itself when a subscription breaks, so there is never
-/// a reason for a second: a second taker in the same process, with its own
-/// nonce, would finish the first's takes as an earlier life's.
+/// nothing until that lands. It subscribes again by itself when a
+/// subscription breaks, so there is never a reason for a second: a second
+/// taker in the same process, with its own nonce, would finish the first's
+/// takes as an earlier life's.
 ///
 /// For each allow to its pool that nothing has extended, it sends a take.
 /// A take that lands is acted on once: [perform] runs, then the outcome is
@@ -193,10 +210,9 @@ final class AllowedActionTaker<A, O> {
     required this.subscribe,
     required this.write,
     required this.perform,
-    TakeNonce? nonce,
     this.wait = waitFor,
     this.onProblem = writeProblemToStderr,
-  }) : nonce = nonce ?? TakeNonce.generate();
+  });
 
   final ReadsAndWritesTakeEntries<A, O> entries;
   final SubscribesToEntries subscribe;
@@ -205,8 +221,10 @@ final class AllowedActionTaker<A, O> {
   /// Carries out an allowed action and says what became of it.
   final Future<Outcome<O>> Function(A action) perform;
 
-  /// This process life's nonce.
-  final TakeNonce nonce;
+  /// This process life's nonce, made here and never passed in: a take
+  /// carrying it is acted on, so a reused nonce would act on another
+  /// life's take.
+  final TakeNonce nonce = TakeNonce.generate();
 
   final Future<void> Function(Duration delay) wait;
   final void Function(TakerProblem problem) onProblem;
@@ -230,13 +248,32 @@ final class AllowedActionTaker<A, O> {
   /// The last entry seen, to subscribe again from.
   ObjectId? _last;
 
-  /// Whether the backlog has been read once: until then nothing is taken,
-  /// since a later backlog entry may show it was taken or finished already.
+  /// Whether this subscription's backlog has been read: until then nothing
+  /// is taken or finished, since a later backlog entry may show it was
+  /// taken or finished already. Reset at every subscribe.
   var _caughtUp = false;
 
   var _closed = false;
+
+  /// Completed by [close], so a wait between retries ends at once.
+  final _closing = Completer<void>();
+
+  /// Takes, actions and outcome writes still running; [close] waits for
+  /// them.
+  final _inFlight = <Future<void>>{};
+
   StreamSubscription<Subscribed>? _subscription;
   Completer<void>? _ended;
+
+  /// Waits [delay], or until [close], whichever comes first.
+  Future<void> _pause(Duration delay) =>
+      Future.any([wait(delay), _closing.future]);
+
+  /// Runs [work] without awaiting it, and keeps it until it settles.
+  void _start(Future<void> work) {
+    _inFlight.add(work);
+    unawaited(work.whenComplete(() => _inFlight.remove(work)));
+  }
 
   /// Writes the serving entry, then subscribes, takes and finishes until
   /// [close]. Throws [ServingRefused] when the logbook refuses the serving
@@ -248,6 +285,7 @@ final class AllowedActionTaker<A, O> {
     var delay = _firstWait;
     while (!_closed) {
       final ended = _ended = Completer<void>();
+      _caughtUp = false;
       _subscription = subscribe(kinds: entries.kinds, from: _last).listen(
         (item) {
           delay = _firstWait;
@@ -275,19 +313,24 @@ final class AllowedActionTaker<A, O> {
         onProblem(ReadInterrupted(e));
       }
       if (_closed) return;
-      await wait(delay);
+      await _pause(delay);
       delay = _next(delay);
     }
   }
 
-  /// Stops subscribing and stops every retry. An action already being
-  /// performed runs on, and its outcome is tried once; one that doesn't
-  /// land is the next life's to finish, by its standing duty.
+  /// Stops subscribing and stops every retry, then completes once nothing
+  /// is in flight. An action already being performed runs on, and its
+  /// outcome is tried once; one that doesn't land is the next life's to
+  /// finish, by its standing duty. A take that lands after this is called
+  /// is not acted on: it too is the next life's. A process that exits on a
+  /// signal awaits this before it exits.
   Future<void> close() async {
     _closed = true;
+    if (!_closing.isCompleted) _closing.complete();
     await _subscription?.cancel();
     final ended = _ended;
     if (ended != null && !ended.isCompleted) ended.complete();
+    await Future.wait(_inFlight.toList());
   }
 
   /// Writes the serving entry as a root, retried until the logbook answers.
@@ -308,7 +351,7 @@ final class AllowedActionTaker<A, O> {
           );
         case WriteFailed(:final why) || Unanswered(:final why):
           onProblem(ServingUnanswered(why));
-          await wait(delay);
+          await _pause(delay);
           delay = _next(delay);
       }
     }
@@ -318,6 +361,17 @@ final class AllowedActionTaker<A, O> {
   void _see(Entry entry) {
     _last = entry.id;
     if (entry.previous case final previous?) _extended.add(previous);
+    // The implementation's reads run inside the subscription's listener,
+    // where an uncaught exception would end the process, and a restart
+    // would read the same entry again.
+    try {
+      _read(entry);
+    } on Exception catch (e) {
+      onProblem(EntryUnreadable(entry.id, e));
+    }
+  }
+
+  void _read(Entry entry) {
     if (entries.allowed(entry) case final action?) {
       _allowed[entry.id] = action;
       if (_caughtUp) _consider(entry.id);
@@ -339,7 +393,7 @@ final class AllowedActionTaker<A, O> {
   /// Takes [decision] when nothing extends it and this life isn't already.
   void _consider(ObjectId decision) {
     if (_extended.contains(decision) || !_taking.add(decision)) return;
-    unawaited(_take(decision));
+    _start(_take(decision));
   }
 
   Future<void> _take(ObjectId decision) async {
@@ -352,7 +406,7 @@ final class AllowedActionTaker<A, O> {
         case NotTip() || WriteRefused():
           return;
         case WriteFailed() || Unanswered():
-          await wait(delay);
+          await _pause(delay);
           delay = _next(delay);
       }
     }
@@ -364,7 +418,7 @@ final class AllowedActionTaker<A, O> {
     if (_extended.contains(take)) return;
     final (:decision, nonce: takenIn) = _takes[take]!;
     if (takenIn == nonce) {
-      unawaited(_act(take, decision));
+      _start(_act(take, decision));
       return;
     }
     final action = _allowed[decision];
@@ -373,9 +427,9 @@ final class AllowedActionTaker<A, O> {
       return;
     }
     if (entries.onlyReads(action)) {
-      unawaited(_act(take, decision));
+      _start(_act(take, decision));
     } else if (_acting.add(take)) {
-      unawaited(
+      _start(
         _record(
           take,
           action,
@@ -392,8 +446,8 @@ final class AllowedActionTaker<A, O> {
 
   Future<void> _act(ObjectId take, ObjectId decision) async {
     // Marked before the effect: whatever answer or entry arrives next, this
-    // life acts on this take once.
-    if (!_acting.add(take)) return;
+    // life acts on this take once. Once closed, nothing new starts.
+    if (_closed || !_acting.add(take)) return;
     final action = _allowed[decision];
     if (action == null) return onProblem(TakeOfUnknownDecision(take));
     Outcome<O> outcome;
@@ -406,13 +460,14 @@ final class AllowedActionTaker<A, O> {
     await _record(take, action, outcome);
   }
 
-  /// Writes [outcome] after [take], retried until the logbook answers or the
-  /// taker closes. The
-  /// same bytes already recorded is success; not the tip means another
-  /// outcome came first, which is as true.
+  /// Writes [outcome] after [take]: once, then retried until the logbook
+  /// answers, the outcome appears, or the taker closes. The same bytes
+  /// already recorded is success; not the tip means another outcome came
+  /// first, which is as true.
   Future<void> _record(ObjectId take, A action, Outcome<O> outcome) async {
     final entry = entries.outcome(action, outcome);
     var delay = _firstWait;
+    bool done() => _closed || _extended.contains(take);
     while (true) {
       switch (await write(entry.kind, entry.body, previous: take)) {
         case Written() || AlreadyRecorded() || NotTip():
@@ -420,8 +475,9 @@ final class AllowedActionTaker<A, O> {
         case WriteRefused(:final refusal):
           return onProblem(OutcomeRefused(take, refusal));
         case WriteFailed() || Unanswered():
-          if (_closed || _extended.contains(take)) return;
-          await wait(delay);
+          if (done()) return;
+          await _pause(delay);
+          if (done()) return;
           delay = _next(delay);
       }
     }
