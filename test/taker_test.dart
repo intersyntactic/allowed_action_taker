@@ -426,10 +426,17 @@ void main() {
   });
 
   group('what the taker holds', () {
-    Future<void> holds(Started t, int chains) => eventually(
-      () async => t.taker.openChains == chains,
-      'holding $chains chains, not ${t.taker.openChains}',
-    );
+    Future<void> holds(Started t, int chains) async {
+      try {
+        await eventually(
+          () async => t.taker.openChains == chains,
+          'holding $chains chains',
+        );
+      } on TestFailure {
+        // The count when the wait gave up, not when it began.
+        fail('never: holding $chains chains; still ${t.taker.openChains}');
+      }
+    }
 
     test('a chain is dropped once its outcome is seen', () async {
       final t = start('web-1');
