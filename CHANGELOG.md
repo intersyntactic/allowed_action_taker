@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- The taker drops what it holds for a chain once nothing more can happen
+  to it: its take has an outcome, or another member's take or the
+  airlock's outcome extends the allow. It holds nothing for entries that
+  aren't this member's. `openChains` says how many it still holds.
+
 ## 0.1.0
 
 - `AllowedActionTaker`: writes the pool's serving entry once, as a root,
