@@ -7,6 +7,9 @@
   the unit holds the chain and is still alive, and the logbook accepts the
   write once that process has ended. A take stops being retried once the
   allow is extended. Every other refusal is still final.
+- Each wait between retries now ends by its own completer. Before, every
+  retry added a listener to a future that completes only at `close`, so
+  listeners built up for the whole driver process during a long outage.
 
 ## 0.2.0
 
