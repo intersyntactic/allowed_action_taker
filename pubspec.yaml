@@ -3,7 +3,7 @@ description: >-
   Takes the airlock's allowed actions from the logbook for one driver unit,
   acts on each at most once per driver process, and records the outcome.
 version: 0.1.0
-repository: https://github.com/intersyntactic/allowed_action_taker
+repository: https://github.com/intersyntactic/driver_unit_take_loop
 
 environment:
   sdk: ^3.13.0
