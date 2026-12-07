@@ -88,6 +88,16 @@ Future<void> settle() =>
 
 Future<void> noWait(Duration _) async {}
 
+/// A short wait that lets I/O run, for a stub that refuses every send.
+Future<void> shortWait(Duration _) =>
+    Future<void>.delayed(const Duration(milliseconds: 5));
+
+/// The logbook's answer while the unit's process that took the chain is
+/// alive.
+final takerAlive = WriteResult.refused(
+  const RefusedWithoutDetail(RefusalWithoutDetail.takingDriverProcessAlive),
+);
+
 /// What one test loop did.
 typedef Started = ({
   DriverUnitTakeLoop<String, String> loop,
@@ -311,6 +321,56 @@ void main() {
       expect(t.performed, isEmpty);
       expect(await chainAfter(d), isEmpty);
     });
+
+    test(
+      'refused while the unit\'s taking process is alive: sent again',
+      () async {
+        var sends = 0;
+        final t = start(
+          'web-1',
+          write: (kind, body, {previous}) async =>
+              kind == takeKind && sends++ < 2
+              ? takerAlive
+              : writer.write(kind, body, previous: previous),
+          wait: shortWait,
+        );
+        final d = await record(decisionKind, 'allow web write:post');
+        final chain = await chainOf(d, 2);
+        expect(sends, 3);
+        expect(t.performed, ['write:post']);
+        expect(chain.last.kind, outcomeKind);
+        expect(t.problems, isEmpty);
+      },
+    );
+
+    test(
+      'refused while the taking process is alive: stops once its take lands',
+      () async {
+        final earlier = TakeNonce.generate();
+        var sends = 0;
+        final t = start(
+          'web-1',
+          write: (kind, body, {previous}) async {
+            if (kind != takeKind) {
+              return writer.write(kind, body, previous: previous);
+            }
+            sends++;
+            return takerAlive;
+          },
+          wait: shortWait,
+        );
+        final d = await record(decisionKind, 'allow web write:post');
+        await eventually(() async => sends >= 2, 'a take sent again');
+        final take = await record(takeKind, 'web-1 ${earlier.hex}', d);
+        final chain = await chainOf(take, 1);
+        expect(outcomeOf(chain.single), isA<StoppedPartway<String>>());
+        await settle();
+        final settled = sends;
+        await settle();
+        expect(sends, settled);
+        expect(t.performed, isEmpty);
+      },
+    );
   });
 
   group('acting', () {
@@ -422,6 +482,27 @@ void main() {
         final chain = await chainOf(take, 1);
         expect(outcomeOf(chain.single), isA<StoppedPartway<String>>());
         expect(t.performed, isEmpty);
+      },
+    );
+
+    test(
+      'its outcome, refused while the taking process is alive, is sent again',
+      () async {
+        final d = await record(decisionKind, 'allow web write:post');
+        final take = await record(takeKind, 'web-1 ${earlier.hex}', d);
+        var outcomes = 0;
+        final t = start(
+          'web-1',
+          write: (kind, body, {previous}) async =>
+              kind == outcomeKind && outcomes++ < 2
+              ? takerAlive
+              : writer.write(kind, body, previous: previous),
+          wait: shortWait,
+        );
+        final chain = await chainOf(take, 1);
+        expect(outcomes, 3);
+        expect(outcomeOf(chain.single), isA<StoppedPartway<String>>());
+        expect(t.problems, isEmpty);
       },
     );
 
