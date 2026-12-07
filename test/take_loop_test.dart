@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:checked_json/checked_json.dart' show JsonValue;
 import 'package:is_driver_unit_take_loop/is_driver_unit_take_loop.dart';
 import 'package:is_content_id/is_content_id.dart' show ObjectId;
 import 'package:is_driver_version_check/is_driver_version_check.dart'
@@ -173,8 +174,10 @@ void main() {
     return chain;
   }
 
-  Outcome<String> outcomeOf(Entry entry) =>
-      Outcome.fromJson(jsonDecode(utf8.decode(entry.body)), (json) => '$json');
+  Outcome<String> outcomeOf(Entry entry) => Outcome.fromJson(
+    JsonValue.parse(jsonDecode(utf8.decode(entry.body))),
+    (output) => output.asString(),
+  );
 
   Started start(
     String unit, {

@@ -31,7 +31,7 @@ typedef EntryToWrite = ({Kind kind, Uint8List body});
 /// [EntryUnreadable] and the entry is skipped. [onlyReads] judges an
 /// action [allowed] already returned, and [serving], [take] and [outcome]
 /// build what this unit writes: these must not throw.
-abstract interface class ReadsAndWritesTakeEntries<A, O> {
+abstract interface class ReadsAndWritesTakeEntries<A, O extends Object> {
   /// The root entry saying this driver process serves this unit's driver.
   /// The loop writes it once, before it subscribes.
   EntryToWrite get serving;
@@ -238,7 +238,7 @@ final class _Chain<A> {
 /// duty performs only reads, which change nothing, and "it may have run" is
 /// true even if the earlier process finishes and its own outcome loses the
 /// tip.
-final class DriverUnitTakeLoop<A, O> {
+final class DriverUnitTakeLoop<A, O extends Object> {
   DriverUnitTakeLoop({
     required this.entries,
     required this.subscribe,

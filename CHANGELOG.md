@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.0
+
+- Moved to is_outcome_vocabulary ^0.3.0 and is_logbook_client ^0.12.0,
+  which bring checked_json ^0.6.0.
+- Breaking: `DriverUnitTakeLoop` and `ReadsAndWritesTakeEntries` take
+  `O extends Object`, as is_outcome_vocabulary's `Outcome` now does. An
+  outcome's output type can't be nullable.
+- The standing duty's `StoppedPartway` with what was done unknown is now
+  written with no `done` key, where it was `done: null`. That's
+  is_outcome_vocabulary 0.3.0's `toJson`, for a driver whose `outcome`
+  uses it.
+
 ## 0.2.1
 
 - A take or an outcome refused `taking-driver-process-alive` is sent again
