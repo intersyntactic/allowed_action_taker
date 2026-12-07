@@ -1,8 +1,7 @@
-name: is_allowed_action_taker
+name: is_driver_unit_take_loop
 description: >-
-  Takes the airlock's allowed actions from the logbook for one driver pool
-  member, acts on each at most once per process life, and records the
-  outcome.
+  Takes the airlock's allowed actions from the logbook for one driver unit,
+  acts on each at most once per driver process, and records the outcome.
 version: 0.1.0
 repository: https://github.com/intersyntactic/allowed_action_taker
 
