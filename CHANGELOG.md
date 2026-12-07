@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1
+
+- A take or an outcome refused `taking-driver-process-alive` is sent again
+  after a wait, the same as one with no answer: another driver process of
+  the unit holds the chain and is still alive, and the logbook accepts the
+  write once that process has ended. A take stops being retried once the
+  allow is extended. Every other refusal is still final.
+
 ## 0.2.0
 
 - Renamed from is_allowed_action_taker. `AllowedActionTaker` is now

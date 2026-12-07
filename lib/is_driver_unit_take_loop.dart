@@ -17,7 +17,7 @@ import 'package:is_driver_version_check/is_driver_version_check.dart'
     show TakeNonce;
 import 'package:is_logbook_client/is_logbook_client.dart';
 import 'package:is_logbook_format/is_logbook_format.dart'
-    show Kind, WriteRefusal;
+    show Kind, RefusalWithoutDetail, RefusedWithoutDetail, WriteRefusal;
 import 'package:is_outcome_vocabulary/is_outcome_vocabulary.dart';
 
 /// An entry to write: its kind and its body, after the logbook's header.
@@ -220,9 +220,10 @@ final class _Chain<A> {
 /// - written, or already recorded (the same bytes, so this process's
 ///   earlier send landed and its answer was lost): act.
 /// - not the tip: another take or the airlock's outcome came first. Drop it.
-/// - refused: do nothing.
-/// - no answer, or failed: send again after a wait, until the allow is
-///   extended.
+/// - refused because the unit's driver process that took the chain is
+///   still alive, no answer, or failed: send again after a wait, until the
+///   allow is extended.
+/// - refused for any other reason: do nothing.
 ///
 /// The subscription settles every answer that was lost or ambiguous: when a
 /// take with this process's nonce appears and this process hasn't acted on
@@ -487,11 +488,17 @@ final class DriverUnitTakeLoop<A, O> {
       switch (await write(take.kind, take.body, previous: decision)) {
         case Written(:final entry) || AlreadyRecorded(:final entry):
           return _act(entry, chain);
-        case NotTip() || WriteRefused():
-          return;
-        case WriteFailed() || Unanswered():
+        case WriteFailed() ||
+            Unanswered() ||
+            WriteRefused(
+              refusal: RefusedWithoutDetail(
+                reason: RefusalWithoutDetail.takingDriverProcessAlive,
+              ),
+            ):
           await _pause(delay);
           delay = _next(delay);
+        case NotTip() || WriteRefused():
+          return;
       }
     }
   }
@@ -554,7 +561,8 @@ final class DriverUnitTakeLoop<A, O> {
   /// Writes [outcome] after [take]: once, then retried until the logbook
   /// answers, the outcome appears, or the loop closes. The same bytes
   /// already recorded is success; not the tip means another outcome came
-  /// first, which is as true.
+  /// first, which is as true. A refusal because the driver process that took
+  /// the chain is alive is retried too; any other refusal is final.
   Future<void> _record(
     ObjectId take,
     _Chain<A> chain,
@@ -568,13 +576,19 @@ final class DriverUnitTakeLoop<A, O> {
       switch (await write(entry.kind, entry.body, previous: take)) {
         case Written() || AlreadyRecorded() || NotTip():
           return;
-        case WriteRefused(:final refusal):
-          return onProblem(OutcomeRefused(take, refusal));
-        case WriteFailed() || Unanswered():
+        case WriteFailed() ||
+            Unanswered() ||
+            WriteRefused(
+              refusal: RefusedWithoutDetail(
+                reason: RefusalWithoutDetail.takingDriverProcessAlive,
+              ),
+            ):
           if (done()) return;
           await _pause(delay);
           if (done()) return;
           delay = _next(delay);
+        case WriteRefused(:final refusal):
+          return onProblem(OutcomeRefused(take, refusal));
       }
     }
   }
