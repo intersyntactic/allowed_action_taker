@@ -425,6 +425,97 @@ void main() {
     });
   });
 
+  group('what the taker holds', () {
+    Future<void> holds(Started t, int chains) async {
+      try {
+        await eventually(
+          () async => t.taker.openChains == chains,
+          'holding $chains chains',
+        );
+      } on TestFailure {
+        // The count when the wait gave up, not when it began.
+        fail('never: holding $chains chains; still ${t.taker.openChains}');
+      }
+    }
+
+    test('a chain is dropped once its outcome is seen', () async {
+      final t = start('web-1');
+      final d = await record(decisionKind, 'allow web write:post');
+      await chainOf(d, 2);
+      await holds(t, 0);
+    });
+
+    test('an earlier life\'s take is dropped once finished', () async {
+      final d = await record(decisionKind, 'allow web write:post');
+      final take = await record(
+        takeKind,
+        'web-1 ${TakeNonce.generate().hex}',
+        d,
+      );
+      final t = start('web-1');
+      await chainOf(take, 1);
+      await holds(t, 0);
+    });
+
+    test('nothing is held for what is not this member\'s', () async {
+      final taken = await record(decisionKind, 'allow web write:a');
+      await record(takeKind, 'web-2 ${TakeNonce.generate().hex}', taken);
+      final ended = await record(decisionKind, 'allow web write:b');
+      await record(outcomeKind, 'nothing ran: expired', ended);
+      await record(decisionKind, 'allow files write:c');
+      await record(decisionKind, 'deny no');
+      // Acted on only after the backlog above has been read.
+      final last = await record(decisionKind, 'allow web write:d');
+      final t = start('web-1');
+      await chainOf(last, 2);
+      await holds(t, 0);
+      expect(t.performed, ['write:d']);
+    });
+
+    test('an allow not yet taken is held until the airlock ends it', () async {
+      final t = start(
+        'web-1',
+        write: (kind, body, {previous}) async => kind == takeKind
+            ? WriteResult.refused(
+                const RefusedWithoutDetail(RefusalWithoutDetail.notTheSlot),
+              )
+            : writer.write(kind, body, previous: previous),
+      );
+      final d = await record(decisionKind, 'allow web write:post');
+      await holds(t, 1);
+      await record(outcomeKind, 'nothing ran: expired', d);
+      await holds(t, 0);
+    });
+
+    test(
+      'a take answered after its outcome is seen is not acted on again',
+      () async {
+        late ObjectId d;
+        final t = start(
+          'web-1',
+          write: (kind, body, {previous}) async {
+            final answer = await writer.write(kind, body, previous: previous);
+            if (kind == takeKind) {
+              // The subscription acts on the take and its outcome lands, and
+              // the chain is dropped, before this answer arrives.
+              await chainOf(d, 2);
+              await eventually(
+                () async => takers.last.openChains == 0,
+                'the chain dropped',
+              );
+            }
+            return answer;
+          },
+        );
+        d = await record(decisionKind, 'allow web write:post');
+        await chainOf(d, 2);
+        await settle();
+        expect(t.performed, ['write:post']);
+        expect(await chainAfter(d), hasLength(2));
+      },
+    );
+  });
+
   group('serving', () {
     /// Every serving entry in the logbook, as their bodies.
     Future<List<String>> servingEntries() async {

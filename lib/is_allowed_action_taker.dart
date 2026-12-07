@@ -168,9 +168,37 @@ const _longestWait = Duration(minutes: 1);
 Duration _next(Duration wait) =>
     wait * 2 > _longestWait ? _longestWait : wait * 2;
 
-/// A take by this member, in any life: the decision it extends, and the
-/// nonce of the life that sent it.
-typedef _Take = ({ObjectId decision, TakeNonce nonce});
+/// One allow to this member's pool, or one take of this member's on a
+/// decision it can't read, and what has happened to it. Work in flight holds
+/// the chain itself, so dropping it from the taker's maps once it closes
+/// never hides an answer from that work.
+final class _Chain<A> {
+  _Chain(this.action);
+
+  /// The allowed action; null when this member's take extends a decision
+  /// it can't read as an allow to its pool.
+  final A? action;
+
+  /// Whether something extends the allow.
+  bool extended = false;
+
+  /// This member's take of it, in any life, and the nonce of that life.
+  ({ObjectId id, TakeNonce nonce})? take;
+
+  /// Whether something extends that take: its outcome.
+  bool finished = false;
+
+  /// Whether this life has begun sending a take for it. Never reset: a take
+  /// refused for good is not sent again.
+  bool taking = false;
+
+  /// Whether this life has begun to act on its take or finish it.
+  bool acting = false;
+
+  /// Nothing more can happen to it: its take has an outcome, or something
+  /// other than this member's take extends the allow.
+  bool get closed => finished || (extended && take == null);
+}
 
 /// Takes allowed actions for one pool member, for the life of its process.
 ///
@@ -231,21 +259,16 @@ final class AllowedActionTaker<A, O> {
   final Future<void> Function(Duration delay) wait;
   final void Function(TakerProblem problem) onProblem;
 
-  /// Allows to this member's pool, by decision.
-  final _allowed = <ObjectId, A>{};
+  /// Chains not yet closed, by decision. A chain is dropped as it closes,
+  /// so the taker holds only what is still open.
+  final _chains = <ObjectId, _Chain<A>>{};
 
-  /// This member's takes, in every life, by take.
-  final _takes = <ObjectId, _Take>{};
+  /// The decision each open chain's take extends, by take.
+  final _decisionOfTake = <ObjectId, ObjectId>{};
 
-  /// Entries that something now extends: an allow taken or ended, a take
-  /// with its outcome.
-  final _extended = <ObjectId>{};
-
-  /// Decisions this life is sending a take for.
-  final _taking = <ObjectId>{};
-
-  /// Takes this life has begun to act on or finish.
-  final _acting = <ObjectId>{};
+  /// How many chains the taker holds: allows not yet taken or ended, and
+  /// takes of this member's without an outcome.
+  int get openChains => _chains.length;
 
   /// The last entry seen, to subscribe again from.
   ObjectId? _last;
@@ -383,7 +406,17 @@ final class AllowedActionTaker<A, O> {
 
   void _see(Entry entry) {
     _last = entry.id;
-    if (entry.previous case final previous?) _extended.add(previous);
+    // An entry extends at most one thing the taker holds: an allow, or a
+    // take of this member's.
+    final previous = entry.previous;
+    final extendedAllow = previous == null ? null : _chains[previous];
+    final decisionOfFinishedTake = previous == null
+        ? null
+        : _decisionOfTake[previous];
+    extendedAllow?.extended = true;
+    if (decisionOfFinishedTake != null) {
+      _chains[decisionOfFinishedTake]?.finished = true;
+    }
     // The implementation's reads run inside the subscription's listener,
     // where an uncaught exception would end the process, and a restart
     // would read the same entry again.
@@ -392,40 +425,64 @@ final class AllowedActionTaker<A, O> {
     } on Exception catch (e) {
       onProblem(EntryUnreadable(entry.id, e));
     }
+    // After the read: this member's own take extends the allow, and keeps
+    // the chain open.
+    if (extendedAllow != null) _dropIfClosed(previous!);
+    if (decisionOfFinishedTake != null) _dropIfClosed(decisionOfFinishedTake);
   }
 
   void _read(Entry entry) {
     if (entries.allowed(entry) case final action?) {
-      _allowed[entry.id] = action;
+      _chains[entry.id] ??= _Chain(action);
       if (_caughtUp) _consider(entry.id);
       return;
     }
     final take = entries.readTake(entry);
     final decision = entry.previous;
     if (take == null || !take.byThisMember || decision == null) return;
-    _takes[entry.id] = (decision: decision, nonce: take.nonce);
-    if (_caughtUp) _considerTake(entry.id);
+    final chain = _chains[decision] ??= _Chain<A>(null)..extended = true;
+    chain.take = (id: entry.id, nonce: take.nonce);
+    _decisionOfTake[entry.id] = decision;
+    if (_caughtUp) _considerTake(chain);
+  }
+
+  /// Drops [decision]'s chain once nothing more can happen to it. Nothing
+  /// later in the log names it: one entry extends an allow or a take, and a
+  /// subscription taken up again starts after the last entry seen.
+  void _dropIfClosed(ObjectId decision) {
+    final chain = _chains[decision];
+    if (chain == null || !chain.closed) return;
+    _chains.remove(decision);
+    if (chain.take case (:final id, nonce: _)) _decisionOfTake.remove(id);
   }
 
   void _catchUp() {
     _caughtUp = true;
-    _allowed.keys.toList().forEach(_consider);
-    _takes.keys.toList().forEach(_considerTake);
+    final open = _chains.entries.toList();
+    for (final MapEntry(key: decision, value: chain) in open) {
+      _consider(decision, chain);
+    }
+    for (final MapEntry(value: chain) in open) {
+      if (chain.take != null) _considerTake(chain);
+    }
   }
 
   /// Takes [decision] when nothing extends it and this life isn't already.
-  void _consider(ObjectId decision) {
-    if (_extended.contains(decision) || !_taking.add(decision)) return;
-    _start(_take(decision));
+  void _consider(ObjectId decision, [_Chain<A>? known]) {
+    final chain = known ?? _chains[decision];
+    if (chain == null || chain.action == null) return;
+    if (chain.extended || chain.taking) return;
+    chain.taking = true;
+    _start(_take(decision, chain));
   }
 
-  Future<void> _take(ObjectId decision) async {
+  Future<void> _take(ObjectId decision, _Chain<A> chain) async {
     final take = entries.take(nonce);
     var delay = _firstWait;
-    while (!_closed && !_extended.contains(decision)) {
+    while (!_closed && !chain.extended) {
       switch (await write(take.kind, take.body, previous: decision)) {
         case Written(:final entry) || AlreadyRecorded(:final entry):
-          return _act(entry, decision);
+          return _act(entry, chain);
         case NotTip() || WriteRefused():
           return;
         case WriteFailed() || Unanswered():
@@ -437,24 +494,29 @@ final class AllowedActionTaker<A, O> {
 
   /// Acts on a take of this member's that nothing extends yet: this life's
   /// own, or the standing duty for another life's.
-  void _considerTake(ObjectId take) {
-    if (_extended.contains(take)) return;
-    final (:decision, nonce: takenIn) = _takes[take]!;
+  void _considerTake(_Chain<A> chain) {
+    final (id: take, nonce: takenIn) = chain.take!;
+    if (chain.finished) return;
     if (takenIn == nonce) {
-      _start(_act(take, decision));
+      _start(_act(take, chain));
       return;
     }
-    final action = _allowed[decision];
+    final action = chain.action;
     if (action == null) {
-      if (_acting.add(take)) onProblem(TakeOfUnknownDecision(take));
+      if (!chain.acting) {
+        chain.acting = true;
+        onProblem(TakeOfUnknownDecision(take));
+      }
       return;
     }
     if (entries.onlyReads(action)) {
-      _start(_act(take, decision));
-    } else if (_acting.add(take)) {
+      _start(_act(take, chain));
+    } else if (!chain.acting) {
+      chain.acting = true;
       _start(
         _record(
           take,
+          chain,
           action,
           const StoppedPartway(
             why:
@@ -467,11 +529,13 @@ final class AllowedActionTaker<A, O> {
     }
   }
 
-  Future<void> _act(ObjectId take, ObjectId decision) async {
+  Future<void> _act(ObjectId take, _Chain<A> chain) async {
     // Marked before the effect: whatever answer or entry arrives next, this
-    // life acts on this take once. Once closed, nothing new starts.
-    if (_closed || !_acting.add(take)) return;
-    final action = _allowed[decision];
+    // life acts on this chain's take once. The logbook accepts one take per
+    // allow, so a chain has one. Once closed, nothing new starts.
+    if (_closed || chain.acting) return;
+    chain.acting = true;
+    final action = chain.action;
     if (action == null) return onProblem(TakeOfUnknownDecision(take));
     Outcome<O> outcome;
     try {
@@ -480,17 +544,22 @@ final class AllowedActionTaker<A, O> {
       onProblem(ActionFailed(take, e));
       outcome = StoppedPartway(why: 'the driver threw: $e', done: null);
     }
-    await _record(take, action, outcome);
+    await _record(take, chain, action, outcome);
   }
 
   /// Writes [outcome] after [take]: once, then retried until the logbook
   /// answers, the outcome appears, or the taker closes. The same bytes
   /// already recorded is success; not the tip means another outcome came
   /// first, which is as true.
-  Future<void> _record(ObjectId take, A action, Outcome<O> outcome) async {
+  Future<void> _record(
+    ObjectId take,
+    _Chain<A> chain,
+    A action,
+    Outcome<O> outcome,
+  ) async {
     final entry = entries.outcome(action, outcome);
     var delay = _firstWait;
-    bool done() => _closed || _extended.contains(take);
+    bool done() => _closed || chain.finished;
     while (true) {
       switch (await write(entry.kind, entry.body, previous: take)) {
         case Written() || AlreadyRecorded() || NotTip():
