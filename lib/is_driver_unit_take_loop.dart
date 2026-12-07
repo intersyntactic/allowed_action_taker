@@ -283,8 +283,10 @@ final class DriverUnitTakeLoop<A, O> {
 
   var _closed = false;
 
-  /// Completed by [close], so a wait between retries ends at once.
-  final _closing = Completer<void>();
+  /// The waits between retries now running, each ended at once by [close].
+  /// One completer per wait, dropped when it ends, so nothing builds up
+  /// across retries.
+  final _pauses = <Completer<void>>{};
 
   /// Takes, actions and outcome writes still running; [close] waits for
   /// them.
@@ -294,8 +296,26 @@ final class DriverUnitTakeLoop<A, O> {
   Completer<void>? _ended;
 
   /// Waits [delay], or until [close], whichever comes first.
-  Future<void> _pause(Duration delay) =>
-      Future.any([wait(delay), _closing.future]);
+  Future<void> _pause(Duration delay) async {
+    if (_closed) return;
+    final ended = Completer<void>();
+    _pauses.add(ended);
+    wait(delay)
+        .then(
+          (_) {
+            if (!ended.isCompleted) ended.complete();
+          },
+          onError: (Object e, StackTrace s) {
+            if (!ended.isCompleted) ended.completeError(e, s);
+          },
+        )
+        .ignore();
+    try {
+      await ended.future;
+    } finally {
+      _pauses.remove(ended);
+    }
+  }
 
   /// Runs [work] without awaiting it, and keeps it until it settles.
   void _start(Future<void> work) {
@@ -377,7 +397,9 @@ final class DriverUnitTakeLoop<A, O> {
   /// Marks the loop closed and ends every wait between retries.
   void _stop() {
     _closed = true;
-    if (!_closing.isCompleted) _closing.complete();
+    for (final ended in _pauses) {
+      if (!ended.isCompleted) ended.complete();
+    }
   }
 
   /// Writes the serving entry as a root, retried until the logbook answers.
