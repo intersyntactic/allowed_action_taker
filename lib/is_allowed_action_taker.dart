@@ -188,7 +188,8 @@ final class _Chain<A> {
   /// Whether something extends that take: its outcome.
   bool finished = false;
 
-  /// Whether this life is sending a take for it.
+  /// Whether this life has begun sending a take for it. Never reset: a take
+  /// refused for good is not sent again.
   bool taking = false;
 
   /// Whether this life has begun to act on its take or finish it.

@@ -457,10 +457,12 @@ void main() {
       await record(outcomeKind, 'nothing ran: expired', ended);
       await record(decisionKind, 'allow files write:c');
       await record(decisionKind, 'deny no');
+      // Acted on only after the backlog above has been read.
+      final last = await record(decisionKind, 'allow web write:d');
       final t = start('web-1');
-      await settle();
-      expect(t.taker.openChains, 0);
-      expect(t.performed, isEmpty);
+      await chainOf(last, 2);
+      await holds(t, 0);
+      expect(t.performed, ['write:d']);
     });
 
     test('an allow not yet taken is held until the airlock ends it', () async {
