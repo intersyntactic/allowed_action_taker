@@ -1,12 +1,11 @@
-/// Takes the airlock's allowed actions from the logbook for one member of a
-/// driver pool, acts on each at most once per process life, and records its
-/// outcome.
+/// Takes the airlock's allowed actions from the logbook for one driver unit,
+/// acts on each at most once per driver process, and records its outcome.
 ///
 /// A decision chain runs `allow ─ take ─ outcome`. The airlock writes the
-/// allow; a pool member extends it with a take naming itself and this
-/// process life's [TakeNonce]; the logbook accepts one take per allow (the
-/// tip picks it); only the taker may then write the outcome. One
-/// [AllowedActionTaker] runs for the whole life of a driver process.
+/// allow; a driver unit extends it with a take naming itself and its driver
+/// process's [TakeNonce]; the logbook accepts one take per allow (the tip
+/// picks it); only the unit that took it may then write the outcome. One
+/// [DriverUnitTakeLoop] runs for the whole of a driver process.
 library;
 
 import 'dart:async';
@@ -14,7 +13,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:is_content_id/is_content_id.dart' show ObjectId;
-import 'package:is_driver_release_check/is_driver_release_check.dart'
+import 'package:is_driver_version_check/is_driver_version_check.dart'
     show TakeNonce;
 import 'package:is_logbook_client/is_logbook_client.dart';
 import 'package:is_logbook_format/is_logbook_format.dart'
@@ -25,46 +24,47 @@ import 'package:is_outcome_vocabulary/is_outcome_vocabulary.dart';
 typedef EntryToWrite = ({Kind kind, Uint8List body});
 
 /// Reads and writes the airlock's decision, take and outcome entries for one
-/// pool member. Its implementation knows their bodies and who this member
-/// is; the taker knows only what each answer means.
+/// driver unit. Its implementation knows their bodies and which unit this
+/// is; the loop knows only what each answer means.
 ///
 /// An [Exception] from [allowed] or [readTake] is reported as
 /// [EntryUnreadable] and the entry is skipped. [onlyReads] judges an
 /// action [allowed] already returned, and [serving], [take] and [outcome]
-/// build what this member writes: these must not throw.
+/// build what this unit writes: these must not throw.
 abstract interface class ReadsAndWritesTakeEntries<A, O> {
-  /// The root entry saying this member's pool is served by this run of its
-  /// unit. The taker writes it once, before it subscribes.
+  /// The root entry saying this driver process serves this unit's driver.
+  /// The loop writes it once, before it subscribes.
   EntryToWrite get serving;
 
   /// The kinds to subscribe to: decisions, takes and outcomes.
   Set<Kind> get kinds;
 
-  /// The action [entry] allows this member's pool, or null when [entry] is
+  /// The action [entry] allows this unit's driver, or null when [entry] is
   /// not an allow addressed to it.
   A? allowed(Entry entry);
 
   /// Whether [action] only reads, so running it twice changes nothing.
   bool onlyReads(A action);
 
-  /// This member's take, in the life [nonce] names.
+  /// This unit's take, in the driver process [nonce] names.
   EntryToWrite take(TakeNonce nonce);
 
-  /// [entry] read as a take: whether this member sent it, in any life, and
-  /// the nonce of the life that did. Null when [entry] is not a take.
-  ({bool byThisMember, TakeNonce nonce})? readTake(Entry entry);
+  /// [entry] read as a take: whether this unit sent it, in any driver
+  /// process, and the nonce of the process that did. Null when [entry] is
+  /// not a take.
+  ({bool byThisUnit, TakeNonce nonce})? readTake(Entry entry);
 
   /// The entry recording [outcome] of [action].
   EntryToWrite outcome(A action, Outcome<O> outcome);
 }
 
-/// Something the taker could not do, handed to its `onProblem`.
-sealed class TakerProblem {
-  const TakerProblem();
+/// Something the loop could not do, handed to its `onProblem`.
+sealed class TakeLoopProblem {
+  const TakeLoopProblem();
 }
 
 /// The logbook refused [take]'s outcome for good; [refusal] is its answer.
-final class OutcomeRefused extends TakerProblem {
+final class OutcomeRefused extends TakeLoopProblem {
   const OutcomeRefused(this.take, this.refusal);
 
   final ObjectId take;
@@ -75,7 +75,7 @@ final class OutcomeRefused extends TakerProblem {
 }
 
 /// Acting on [take] threw [exception]; its outcome says it stopped partway.
-final class ActionFailed extends TakerProblem {
+final class ActionFailed extends TakeLoopProblem {
   const ActionFailed(this.take, this.exception);
 
   final ObjectId take;
@@ -85,20 +85,20 @@ final class ActionFailed extends TakerProblem {
   String toString() => 'acting on take ${take.hex} threw: $exception';
 }
 
-/// An earlier life's [take] extends a decision this member can't read as
-/// an allow to its pool, so the taker can't say what it was.
-final class TakeOfUnknownDecision extends TakerProblem {
+/// An earlier driver process's [take] extends a decision this unit can't
+/// read as an allow to its driver, so the loop can't say what it was.
+final class TakeOfUnknownDecision extends TakeLoopProblem {
   const TakeOfUnknownDecision(this.take);
 
   final ObjectId take;
 
   @override
-  String toString() => 'take ${take.hex} extends no allow this member reads';
+  String toString() => 'take ${take.hex} extends no allow this unit reads';
 }
 
-/// The implementation threw [exception] reading [entry]; the taker skips
+/// The implementation threw [exception] reading [entry]; the loop skips
 /// it, so an allow it can't read is never taken.
-final class EntryUnreadable extends TakerProblem {
+final class EntryUnreadable extends TakeLoopProblem {
   const EntryUnreadable(this.entry, this.exception);
 
   final ObjectId entry;
@@ -108,9 +108,9 @@ final class EntryUnreadable extends TakerProblem {
   String toString() => 'entry ${entry.hex} unreadable: $exception';
 }
 
-/// The serving entry got no answer, or failed for [why]; the taker sends it
+/// The serving entry got no answer, or failed for [why]; the loop sends it
 /// again after a wait, and takes nothing until it lands.
-final class ServingUnanswered extends TakerProblem {
+final class ServingUnanswered extends TakeLoopProblem {
   const ServingUnanswered(this.why);
 
   final String why;
@@ -119,8 +119,8 @@ final class ServingUnanswered extends TakerProblem {
   String toString() => 'serving entry not answered: $why';
 }
 
-/// The logbook refused this member's serving entry for good; [refusal] is
-/// its answer. Thrown by [AllowedActionTaker.run]: the process should exit.
+/// The logbook refused this unit's serving entry for good; [refusal] is
+/// its answer. Thrown by [DriverUnitTakeLoop.run]: the process should exit.
 final class ServingRefused implements Exception {
   const ServingRefused(this.refusal);
 
@@ -130,8 +130,8 @@ final class ServingRefused implements Exception {
   String toString() => 'serving entry refused: ${refusal.why}';
 }
 
-/// The subscription ended with [failure]; the taker subscribes again.
-final class ReadInterrupted extends TakerProblem {
+/// The subscription ended with [failure]; the loop subscribes again.
+final class ReadInterrupted extends TakeLoopProblem {
   const ReadInterrupted(this.failure);
 
   final ReadFailure failure;
@@ -158,8 +158,8 @@ typedef SubscribesToEntries = Stream<Subscribed> Function({
 Future<void> waitFor(Duration delay) => Future<void>.delayed(delay);
 
 /// Writes [problem] to stderr.
-void writeProblemToStderr(TakerProblem problem) =>
-    stderr.writeln('allowed action taker: $problem');
+void writeProblemToStderr(TakeLoopProblem problem) =>
+    stderr.writeln('driver unit take loop: $problem');
 
 /// The first wait before a retry; each retry doubles it, up to [_longestWait].
 const _firstWait = Duration(seconds: 1);
@@ -168,74 +168,77 @@ const _longestWait = Duration(minutes: 1);
 Duration _next(Duration wait) =>
     wait * 2 > _longestWait ? _longestWait : wait * 2;
 
-/// One allow to this member's pool, or one take of this member's on a
+/// One allow to this unit's driver, or one take of this unit's on a
 /// decision it can't read, and what has happened to it. Work in flight holds
-/// the chain itself, so dropping it from the taker's maps once it closes
+/// the chain itself, so dropping it from the loop's maps once it closes
 /// never hides an answer from that work.
 final class _Chain<A> {
   _Chain(this.action);
 
-  /// The allowed action; null when this member's take extends a decision
-  /// it can't read as an allow to its pool.
+  /// The allowed action; null when this unit's take extends a decision it
+  /// can't read as an allow to its driver.
   final A? action;
 
   /// Whether something extends the allow.
   bool extended = false;
 
-  /// This member's take of it, in any life, and the nonce of that life.
+  /// This unit's take of it, in any driver process, and that process's
+  /// nonce.
   ({ObjectId id, TakeNonce nonce})? take;
 
   /// Whether something extends that take: its outcome.
   bool finished = false;
 
-  /// Whether this life has begun sending a take for it. Never reset: a take
-  /// refused for good is not sent again.
+  /// Whether this driver process has begun sending a take for it. Never
+  /// reset: a take refused for good is not sent again.
   bool taking = false;
 
-  /// Whether this life has begun to act on its take or finish it.
+  /// Whether this driver process has begun to act on its take or finish it.
   bool acting = false;
 
   /// Nothing more can happen to it: its take has an outcome, or something
-  /// other than this member's take extends the allow.
+  /// other than this unit's take extends the allow.
   bool get closed => finished || (extended && take == null);
 }
 
-/// Takes allowed actions for one pool member, for the life of its process.
+/// Takes allowed actions for one driver unit, for the whole of its driver
+/// process.
 ///
 /// Make one per process, and [run] it until the process ends. It writes
-/// the pool's serving entry once, before it first subscribes, and takes
-/// nothing until that lands. It subscribes again by itself when a
-/// subscription breaks, so there is never a reason for a second: a second
-/// taker in the same process, with its own nonce, would finish the first's
-/// takes as an earlier life's.
+/// the serving entry once, before it first subscribes, and takes nothing
+/// until that lands. It subscribes again by itself when a subscription
+/// breaks, so there is never a reason for a second: a second loop in the
+/// same process, with its own nonce, would finish the first's takes as an
+/// earlier driver process's.
 ///
-/// For each allow to its pool that nothing has extended, it sends a take.
+/// For each allow to its driver that nothing has extended, it sends a take.
 /// A take that lands is acted on once: [perform] runs, then the outcome is
 /// written after the take, retried until the logbook answers. The take is
 /// marked as being acted on before [perform] is called, never after.
 ///
 /// What a take's answer means:
-/// - written, or already recorded (the same bytes, so this life's earlier
-///   send landed and its answer was lost): act.
+/// - written, or already recorded (the same bytes, so this process's
+///   earlier send landed and its answer was lost): act.
 /// - not the tip: another take or the airlock's outcome came first. Drop it.
 /// - refused: do nothing.
 /// - no answer, or failed: send again after a wait, until the allow is
 ///   extended.
 ///
 /// The subscription settles every answer that was lost or ambiguous: when a
-/// take with this life's nonce appears and this life hasn't acted on it, it
-/// acts. Only this life can have sent that take, and an accepted take is
-/// always this member's to act on. So the order in which the logbook checks
-/// a retried take never decides whether it runs.
+/// take with this process's nonce appears and this process hasn't acted on
+/// it, it acts. Only this process can have sent that take, and an accepted
+/// take is always this unit's to act on. So the order in which the logbook
+/// checks a retried take never decides whether it runs.
 ///
-/// The standing duty, for its whole life: a take by this member from
-/// another life, with nothing after it, is finished. A read is acted on
-/// again; anything else gets `StoppedPartway(done: null)` and is never
-/// acted on. This is safe whether or not that life has ended: the duty
-/// performs only reads, which change nothing, and "it may have run" is true
-/// even if the earlier life finishes and its own outcome loses the tip.
-final class AllowedActionTaker<A, O> {
-  AllowedActionTaker({
+/// The standing duty, for the whole process: a take by this unit from
+/// another driver process, with nothing after it, is finished. A read is
+/// acted on again; anything else gets `StoppedPartway(done: null)` and is
+/// never acted on. This is safe whether or not that process has ended: the
+/// duty performs only reads, which change nothing, and "it may have run" is
+/// true even if the earlier process finishes and its own outcome loses the
+/// tip.
+final class DriverUnitTakeLoop<A, O> {
+  DriverUnitTakeLoop({
     required this.entries,
     required this.subscribe,
     required this.write,
@@ -251,23 +254,23 @@ final class AllowedActionTaker<A, O> {
   /// Carries out an allowed action and says what became of it.
   final Future<Outcome<O>> Function(A action) perform;
 
-  /// This process life's nonce, made here and never passed in: a take
+  /// This driver process's nonce, made here and never passed in: a take
   /// carrying it is acted on, so a reused nonce would act on another
-  /// life's take.
+  /// process's take.
   final TakeNonce nonce = TakeNonce.generate();
 
   final Future<void> Function(Duration delay) wait;
-  final void Function(TakerProblem problem) onProblem;
+  final void Function(TakeLoopProblem problem) onProblem;
 
   /// Chains not yet closed, by decision. A chain is dropped as it closes,
-  /// so the taker holds only what is still open.
+  /// so the loop holds only what is still open.
   final _chains = <ObjectId, _Chain<A>>{};
 
   /// The decision each open chain's take extends, by take.
   final _decisionOfTake = <ObjectId, ObjectId>{};
 
-  /// How many chains the taker holds: allows not yet taken or ended, and
-  /// takes of this member's without an outcome.
+  /// How many chains the loop holds: allows not yet taken or ended, and
+  /// takes of this unit's without an outcome.
   int get openChains => _chains.length;
 
   /// The last entry seen, to subscribe again from.
@@ -302,9 +305,9 @@ final class AllowedActionTaker<A, O> {
 
   /// Writes the serving entry, then subscribes, takes and finishes until
   /// [close]. Throws [ServingRefused] when the logbook refuses the serving
-  /// entry, and [ReadRefused] when it refuses this member's subscription,
+  /// entry, and [ReadRefused] when it refuses this unit's subscription,
   /// which a retry would not change; any other [ReadFailure] is reported
-  /// and the taker subscribes again after a wait.
+  /// and the loop subscribes again after a wait.
   Future<void> run() async {
     // In flight like any write, so close waits for it.
     final serving = _serve();
@@ -352,12 +355,12 @@ final class AllowedActionTaker<A, O> {
 
   /// Stops subscribing and stops every retry, then completes once nothing
   /// is in flight. An action already being performed runs on, and its
-  /// outcome is tried once; one that doesn't land is the next life's to
-  /// finish, by its standing duty. A take that lands after this is called
-  /// is not acted on: it too is the next life's. A process that exits on a
-  /// signal awaits this before it exits. It never throws: a failure in
-  /// flight is reported where it happened ([run] throws it, or the process
-  /// ends on it).
+  /// outcome is tried once; one that doesn't land is the next driver
+  /// process's to finish, by its standing duty. A take that lands after
+  /// this is called is not acted on: it too is the next process's. A
+  /// process that exits on a signal awaits this before it exits. It never
+  /// throws: a failure in flight is reported where it happened ([run]
+  /// throws it, or the process ends on it).
   Future<void> close() async {
     _stop();
     await _subscription?.cancel();
@@ -371,14 +374,14 @@ final class AllowedActionTaker<A, O> {
     }
   }
 
-  /// Marks the taker closed and ends every wait between retries.
+  /// Marks the loop closed and ends every wait between retries.
   void _stop() {
     _closed = true;
     if (!_closing.isCompleted) _closing.complete();
   }
 
   /// Writes the serving entry as a root, retried until the logbook answers.
-  /// False when the taker closed first.
+  /// False when the loop closed first.
   Future<bool> _serve() async {
     final serving = entries.serving;
     var delay = _firstWait;
@@ -406,8 +409,8 @@ final class AllowedActionTaker<A, O> {
 
   void _see(Entry entry) {
     _last = entry.id;
-    // An entry extends at most one thing the taker holds: an allow, or a
-    // take of this member's.
+    // An entry extends at most one thing the loop holds: an allow, or a
+    // take of this unit's.
     final previous = entry.previous;
     final extendedAllow = previous == null ? null : _chains[previous];
     final decisionOfFinishedTake = previous == null
@@ -425,7 +428,7 @@ final class AllowedActionTaker<A, O> {
     } on Exception catch (e) {
       onProblem(EntryUnreadable(entry.id, e));
     }
-    // After the read: this member's own take extends the allow, and keeps
+    // After the read: this unit's own take extends the allow, and keeps
     // the chain open.
     if (extendedAllow != null) _dropIfClosed(previous!);
     if (decisionOfFinishedTake != null) _dropIfClosed(decisionOfFinishedTake);
@@ -439,7 +442,7 @@ final class AllowedActionTaker<A, O> {
     }
     final take = entries.readTake(entry);
     final decision = entry.previous;
-    if (take == null || !take.byThisMember || decision == null) return;
+    if (take == null || !take.byThisUnit || decision == null) return;
     final chain = _chains[decision] ??= _Chain<A>(null)..extended = true;
     chain.take = (id: entry.id, nonce: take.nonce);
     _decisionOfTake[entry.id] = decision;
@@ -467,7 +470,8 @@ final class AllowedActionTaker<A, O> {
     }
   }
 
-  /// Takes [decision] when nothing extends it and this life isn't already.
+  /// Takes [decision] when nothing extends it and this process isn't
+  /// already.
   void _consider(ObjectId decision, [_Chain<A>? known]) {
     final chain = known ?? _chains[decision];
     if (chain == null || chain.action == null) return;
@@ -492,8 +496,8 @@ final class AllowedActionTaker<A, O> {
     }
   }
 
-  /// Acts on a take of this member's that nothing extends yet: this life's
-  /// own, or the standing duty for another life's.
+  /// Acts on a take of this unit's that nothing extends yet: this driver
+  /// process's own, or the standing duty for another process's.
   void _considerTake(_Chain<A> chain) {
     final (id: take, nonce: takenIn) = chain.take!;
     if (chain.finished) return;
@@ -531,8 +535,8 @@ final class AllowedActionTaker<A, O> {
 
   Future<void> _act(ObjectId take, _Chain<A> chain) async {
     // Marked before the effect: whatever answer or entry arrives next, this
-    // life acts on this chain's take once. The logbook accepts one take per
-    // allow, so a chain has one. Once closed, nothing new starts.
+    // process acts on this chain's take once. The logbook accepts one take
+    // per allow, so a chain has one. Once closed, nothing new starts.
     if (_closed || chain.acting) return;
     chain.acting = true;
     final action = chain.action;
@@ -548,7 +552,7 @@ final class AllowedActionTaker<A, O> {
   }
 
   /// Writes [outcome] after [take]: once, then retried until the logbook
-  /// answers, the outcome appears, or the taker closes. The same bytes
+  /// answers, the outcome appears, or the loop closes. The same bytes
   /// already recorded is success; not the tip means another outcome came
   /// first, which is as true.
   Future<void> _record(

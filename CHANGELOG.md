@@ -1,11 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
-- The taker drops what it holds for a chain once nothing more can happen
-  to it: its take has an outcome, or another member's take or the
-  airlock's outcome extends the allow. It holds nothing for entries that
-  aren't this member's. `openChains` says how many it still holds.
+- Renamed from is_allowed_action_taker. `AllowedActionTaker` is now
+  `DriverUnitTakeLoop`, `TakerProblem` is `TakeLoopProblem`, and
+  `readTake`'s `byThisMember` is `byThisUnit`. The library is
+  `package:is_driver_unit_take_loop/is_driver_unit_take_loop.dart`. Nothing
+  keeps the old names.
+- The words follow: a pool is a driver, a pool member is a driver unit,
+  and one run of a unit is a driver process.
+- The loop drops what it holds for a chain once nothing more can happen to
+  it: its take has an outcome, or another unit's take or the airlock's
+  outcome extends the allow. It holds nothing for entries that aren't this
+  unit's. `openChains` says how many it still holds.
+- On is_driver_version_check ^0.4.0 (was is_driver_release_check; its
+  `TakeNonce` is unchanged), is_logbook_client ^0.11.0 and
+  is_logbook_format ^0.5.0.
 
 ## 0.1.0
 

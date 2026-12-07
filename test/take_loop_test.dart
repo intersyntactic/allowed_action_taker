@@ -3,9 +3,9 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:is_allowed_action_taker/is_allowed_action_taker.dart';
+import 'package:is_driver_unit_take_loop/is_driver_unit_take_loop.dart';
 import 'package:is_content_id/is_content_id.dart' show ObjectId;
-import 'package:is_driver_release_check/is_driver_release_check.dart'
+import 'package:is_driver_version_check/is_driver_version_check.dart'
     show TakeNonce;
 import 'package:is_logbook/is_logbook.dart';
 import 'package:is_logbook/service.dart';
@@ -22,19 +22,19 @@ final takeKind = Kind.parse('take')!;
 final outcomeKind = Kind.parse('outcome')!;
 final servingKind = Kind.parse('serving')!;
 
-/// Bodies for the tests: a decision is `allow <pool> <action>` or
+/// Bodies for the tests: a decision is `allow <driver> <action>` or
 /// `deny <why>`, an action is `read:<x>` or `write:<x>`, a take is
-/// `<member> <nonce>`, an outcome is its JSON, serving is
-/// `serving <pool> <member>`. A decision `unreadable` makes `allowed` throw.
+/// `<unit> <nonce>`, an outcome is its JSON, serving is
+/// `serving <driver> <unit>`. A decision `unreadable` makes `allowed` throw.
 final class TestEntries implements ReadsAndWritesTakeEntries<String, String> {
-  TestEntries(this.member, {this.pool = 'web'});
+  TestEntries(this.unit, {this.driver = 'web'});
 
-  final String member;
-  final String pool;
+  final String unit;
+  final String driver;
 
   @override
   EntryToWrite get serving =>
-      (kind: servingKind, body: bytesOf('serving $pool $member'));
+      (kind: servingKind, body: bytesOf('serving $driver $unit'));
 
   @override
   Set<Kind> get kinds => {decisionKind, takeKind, outcomeKind};
@@ -44,7 +44,7 @@ final class TestEntries implements ReadsAndWritesTakeEntries<String, String> {
     if (entry.kind != decisionKind) return null;
     return switch (utf8.decode(entry.body).split(' ')) {
       ['unreadable'] => throw const FormatException('unreadable decision'),
-      ['allow', final p, final action] when p == pool => action,
+      ['allow', final p, final action] when p == driver => action,
       _ => null,
     };
   }
@@ -54,14 +54,14 @@ final class TestEntries implements ReadsAndWritesTakeEntries<String, String> {
 
   @override
   EntryToWrite take(TakeNonce nonce) =>
-      (kind: takeKind, body: bytesOf('$member ${nonce.hex}'));
+      (kind: takeKind, body: bytesOf('$unit ${nonce.hex}'));
 
   @override
-  ({bool byThisMember, TakeNonce nonce})? readTake(Entry entry) {
+  ({bool byThisUnit, TakeNonce nonce})? readTake(Entry entry) {
     if (entry.kind != takeKind) return null;
     return switch (utf8.decode(entry.body).split(' ')) {
       [final who, final hex] when TakeNonce.parse(hex) != null => (
-        byThisMember: who == member,
+        byThisUnit: who == unit,
         nonce: TakeNonce.parse(hex)!,
       ),
       _ => null,
@@ -88,11 +88,11 @@ Future<void> settle() =>
 
 Future<void> noWait(Duration _) async {}
 
-/// What one test taker did.
+/// What one test loop did.
 typedef Started = ({
-  AllowedActionTaker<String, String> taker,
+  DriverUnitTakeLoop<String, String> loop,
   List<String> performed,
-  List<TakerProblem> problems,
+  List<TakeLoopProblem> problems,
 });
 
 void main() {
@@ -101,15 +101,22 @@ void main() {
   late LogbookService service;
   late LogbookWriter writer;
   late LogbookReader reader;
-  final takers = <AllowedActionTaker<String, String>>[];
+  final loops = <DriverUnitTakeLoop<String, String>>[];
 
   setUp(() async {
     // Unix socket paths are short (about 104 bytes on macOS).
     dir = Directory('/tmp').createTempSync('at');
     service = await LogbookService.start(
       Logbook.open(Directory('${dir.path}/j')..createSync())!,
+      // A take follows a decision; an outcome follows a take, or the
+      // decision itself when the airlock ends it untaken.
       SenderTable.parse(
-        bytesOf('$me decision take outcome serving\nreads: $me *\n'),
+        bytesOf(
+          '$me decision take outcome serving\n'
+          'reads: $me *\n'
+          'extends: take decision\n'
+          'extends: outcome decision take\n',
+        ),
       ),
       File('${dir.path}/w.sock'),
       readSocket: File('${dir.path}/r.sock'),
@@ -119,10 +126,10 @@ void main() {
   });
 
   tearDown(() async {
-    for (final t in takers) {
+    for (final t in loops) {
       await t.close();
     }
-    takers.clear();
+    loops.clear();
     await service.close();
     dir.deleteSync(recursive: true);
   });
@@ -160,16 +167,16 @@ void main() {
       Outcome.fromJson(jsonDecode(utf8.decode(entry.body)), (json) => '$json');
 
   Started start(
-    String member, {
+    String unit, {
     WritesEntry? write,
     SubscribesToEntries? subscribe,
     Future<Outcome<String>> Function(String action)? perform,
     Future<void> Function(Duration delay)? wait,
   }) {
     final performed = <String>[];
-    final problems = <TakerProblem>[];
-    final taker = AllowedActionTaker<String, String>(
-      entries: TestEntries(member),
+    final problems = <TakeLoopProblem>[];
+    final loop = DriverUnitTakeLoop<String, String>(
+      entries: TestEntries(unit),
       subscribe: subscribe ?? reader.subscribe,
       write: write ?? writer.write,
       perform: (action) async {
@@ -179,24 +186,27 @@ void main() {
       wait: wait ?? noWait,
       onProblem: problems.add,
     );
-    takers.add(taker);
-    unawaited(taker.run());
-    return (taker: taker, performed: performed, problems: problems);
+    loops.add(loop);
+    unawaited(loop.run());
+    return (loop: loop, performed: performed, problems: problems);
   }
 
   group('a take', () {
-    test('of an allow to its pool: acted on once, outcome after it', () async {
-      final t = start('web-1');
-      final d = await record(decisionKind, 'allow web write:post');
-      final chain = await chainOf(d, 2);
-      expect(t.performed, ['write:post']);
-      expect(chain.map((e) => e.kind), [takeKind, outcomeKind]);
-      expect(utf8.decode(chain[0].body), 'web-1 ${t.taker.nonce.hex}');
-      expect((outcomeOf(chain[1]) as Ran<String>).output, 'did write:post');
-      await settle();
-      expect(t.performed, hasLength(1));
-      expect(t.problems, isEmpty);
-    });
+    test(
+      'of an allow to its driver: acted on once, outcome after it',
+      () async {
+        final t = start('web-1');
+        final d = await record(decisionKind, 'allow web write:post');
+        final chain = await chainOf(d, 2);
+        expect(t.performed, ['write:post']);
+        expect(chain.map((e) => e.kind), [takeKind, outcomeKind]);
+        expect(utf8.decode(chain[0].body), 'web-1 ${t.loop.nonce.hex}');
+        expect((outcomeOf(chain[1]) as Ran<String>).output, 'did write:post');
+        await settle();
+        expect(t.performed, hasLength(1));
+        expect(t.problems, isEmpty);
+      },
+    );
 
     test('of an allow already in the backlog', () async {
       final d = await record(decisionKind, 'allow web write:post');
@@ -215,7 +225,7 @@ void main() {
     });
 
     test(
-      'of two allows in one life: each its own take, each acted on',
+      'of two allows in one driver process: each its own take, each acted on',
       () async {
         final t = start('web-1');
         final first = await record(decisionKind, 'allow web write:a');
@@ -227,7 +237,7 @@ void main() {
       },
     );
 
-    test('by two members racing: one wins the tip and acts', () async {
+    test('by two units racing: one wins the tip and acts', () async {
       final a = start('web-1');
       final b = start('web-2');
       final d = await record(decisionKind, 'allow web write:post');
@@ -290,7 +300,9 @@ void main() {
         'web-1',
         write: (kind, body, {previous}) async => kind == takeKind
             ? WriteResult.refused(
-                const RefusedWithoutDetail(RefusalWithoutDetail.notTheSlot),
+                const RefusedWithoutDetail(
+                  RefusalWithoutDetail.notInTheDriverUnit,
+                ),
               )
             : writer.write(kind, body, previous: previous),
       );
@@ -367,7 +379,7 @@ void main() {
     final earlier = TakeNonce.generate();
 
     test(
-      'a write an earlier life took: may have run, never acted on',
+      'a write an earlier driver process took: may have run, never acted on',
       () async {
         final d = await record(decisionKind, 'allow web write:post');
         final take = await record(takeKind, 'web-1 ${earlier.hex}', d);
@@ -380,7 +392,7 @@ void main() {
       },
     );
 
-    test('a read an earlier life took: read again', () async {
+    test('a read an earlier driver process took: read again', () async {
       final d = await record(decisionKind, 'allow web read:page');
       final take = await record(takeKind, 'web-1 ${earlier.hex}', d);
       final t = start('web-1');
@@ -390,15 +402,17 @@ void main() {
     });
 
     test(
-      'finishes an earlier life\'s take that lands after it started',
+      'finishes an earlier driver process\'s take that lands after it started',
       () async {
-        // This life can't take the allow (its takes are refused), so the
-        // earlier life's take, written afterwards, is what extends it.
+        // This process can't take the allow (its takes are refused), so the
+        // earlier process's take, written afterwards, is what extends it.
         final t = start(
           'web-1',
           write: (kind, body, {previous}) async => kind == takeKind
               ? WriteResult.refused(
-                  const RefusedWithoutDetail(RefusalWithoutDetail.notTheSlot),
+                  const RefusedWithoutDetail(
+                    RefusalWithoutDetail.notInTheDriverUnit,
+                  ),
                 )
               : writer.write(kind, body, previous: previous),
         );
@@ -411,7 +425,7 @@ void main() {
       },
     );
 
-    test('leaves alone another member\'s take, and a finished one', () async {
+    test('leaves alone another unit\'s take, and a finished one', () async {
       final d1 = await record(decisionKind, 'allow web write:a');
       final other = await record(takeKind, 'web-2 ${earlier.hex}', d1);
       final d2 = await record(decisionKind, 'allow web write:b');
@@ -425,16 +439,16 @@ void main() {
     });
   });
 
-  group('what the taker holds', () {
+  group('what the loop holds', () {
     Future<void> holds(Started t, int chains) async {
       try {
         await eventually(
-          () async => t.taker.openChains == chains,
+          () async => t.loop.openChains == chains,
           'holding $chains chains',
         );
       } on TestFailure {
         // The count when the wait gave up, not when it began.
-        fail('never: holding $chains chains; still ${t.taker.openChains}');
+        fail('never: holding $chains chains; still ${t.loop.openChains}');
       }
     }
 
@@ -445,19 +459,22 @@ void main() {
       await holds(t, 0);
     });
 
-    test('an earlier life\'s take is dropped once finished', () async {
-      final d = await record(decisionKind, 'allow web write:post');
-      final take = await record(
-        takeKind,
-        'web-1 ${TakeNonce.generate().hex}',
-        d,
-      );
-      final t = start('web-1');
-      await chainOf(take, 1);
-      await holds(t, 0);
-    });
+    test(
+      'an earlier driver process\'s take is dropped once finished',
+      () async {
+        final d = await record(decisionKind, 'allow web write:post');
+        final take = await record(
+          takeKind,
+          'web-1 ${TakeNonce.generate().hex}',
+          d,
+        );
+        final t = start('web-1');
+        await chainOf(take, 1);
+        await holds(t, 0);
+      },
+    );
 
-    test('nothing is held for what is not this member\'s', () async {
+    test('nothing is held for what is not this unit\'s', () async {
       final taken = await record(decisionKind, 'allow web write:a');
       await record(takeKind, 'web-2 ${TakeNonce.generate().hex}', taken);
       final ended = await record(decisionKind, 'allow web write:b');
@@ -477,7 +494,9 @@ void main() {
         'web-1',
         write: (kind, body, {previous}) async => kind == takeKind
             ? WriteResult.refused(
-                const RefusedWithoutDetail(RefusalWithoutDetail.notTheSlot),
+                const RefusedWithoutDetail(
+                  RefusalWithoutDetail.notInTheDriverUnit,
+                ),
               )
             : writer.write(kind, body, previous: previous),
       );
@@ -500,7 +519,7 @@ void main() {
               // the chain is dropped, before this answer arrives.
               await chainOf(d, 2);
               await eventually(
-                () async => takers.last.openChains == 0,
+                () async => loops.last.openChains == 0,
                 'the chain dropped',
               );
             }
@@ -530,7 +549,7 @@ void main() {
       return seen;
     }
 
-    test('is written as a root before the taker subscribes', () async {
+    test('is written as a root before the loop subscribes', () async {
       var servingLanded = false;
       var servingBeforeSubscribe = false;
       start(
@@ -574,7 +593,7 @@ void main() {
       expect(servings, 1);
     });
 
-    test('already recorded by this run: the taker goes on', () async {
+    test('already recorded by this run: the loop goes on', () async {
       await record(servingKind, 'serving web web-1');
       final t = start('web-1');
       final d = await record(decisionKind, 'allow web write:post');
@@ -614,9 +633,9 @@ void main() {
       },
     );
 
-    test('refused: run throws, and the taker never subscribes', () async {
+    test('refused: run throws, and the loop never subscribes', () async {
       var subscribed = false;
-      final taker = AllowedActionTaker<String, String>(
+      final loop = DriverUnitTakeLoop<String, String>(
         entries: TestEntries('web-1'),
         subscribe: ({kinds, from}) {
           subscribed = true;
@@ -629,7 +648,7 @@ void main() {
         onProblem: (_) {},
       );
       await expectLater(
-        taker.run(),
+        loop.run(),
         throwsA(
           isA<ServingRefused>().having(
             (e) => e.refusal,
@@ -671,8 +690,8 @@ void main() {
       expect(t.problems.single, isA<ReadInterrupted>());
     });
 
-    test('refused, ends the taker', () async {
-      final taker = AllowedActionTaker<String, String>(
+    test('refused, ends the loop', () async {
+      final loop = DriverUnitTakeLoop<String, String>(
         entries: TestEntries('web-1'),
         subscribe: ({kinds, from}) =>
             Stream<Subscribed>.error(const ReadRefused('not-granted take')),
@@ -681,7 +700,7 @@ void main() {
         wait: noWait,
         onProblem: (_) {},
       );
-      await expectLater(taker.run(), throwsA(isA<ReadRefused>()));
+      await expectLater(loop.run(), throwsA(isA<ReadRefused>()));
     });
 
     test('reopened, reads its backlog before taking anything', () async {
@@ -742,7 +761,7 @@ void main() {
       () async {
         var servingSent = false;
         final answer = Completer<void>();
-        final taker = AllowedActionTaker<String, String>(
+        final loop = DriverUnitTakeLoop<String, String>(
           entries: TestEntries('web-1'),
           subscribe: reader.subscribe,
           write: (kind, body, {previous}) async {
@@ -756,12 +775,9 @@ void main() {
           wait: noWait,
           onProblem: (_) {},
         );
-        final running = expectLater(
-          taker.run(),
-          throwsA(isA<ServingRefused>()),
-        );
+        final running = expectLater(loop.run(), throwsA(isA<ServingRefused>()));
         await eventually(() async => servingSent, 'the serving entry sent');
-        final closing = taker.close();
+        final closing = loop.close();
         answer.complete();
         await expectLater(closing, completes);
         await running;
@@ -783,7 +799,7 @@ void main() {
       );
       await eventually(() async => servingSent, 'the serving entry sent');
       var closed = false;
-      final closing = t.taker.close().then((_) => closed = true);
+      final closing = t.loop.close().then((_) => closed = true);
       await settle();
       expect(closed, isFalse);
       answer.complete();
@@ -804,7 +820,7 @@ void main() {
       final d = await record(decisionKind, 'allow web write:post');
       await started.future;
       var closed = false;
-      final closing = t.taker.close().then((_) => closed = true);
+      final closing = t.loop.close().then((_) => closed = true);
       await settle();
       expect(closed, isFalse);
       release.complete();
@@ -827,7 +843,7 @@ void main() {
       );
       final d = await record(decisionKind, 'allow web write:post');
       await eventually(() async => takeSent, 'a take sent');
-      final closing = t.taker.close();
+      final closing = t.loop.close();
       answer.complete();
       await closing;
       await settle();
@@ -855,7 +871,7 @@ void main() {
       );
       await record(decisionKind, 'allow web write:post');
       await waiting.future;
-      await t.taker.close();
+      await t.loop.close();
       await settle();
       expect(outcomes, 1);
     });
