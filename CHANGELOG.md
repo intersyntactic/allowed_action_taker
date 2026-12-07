@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - Renamed from is_allowed_action_taker. `AllowedActionTaker` is now
   `DriverUnitTakeLoop`, `TakerProblem` is `TakeLoopProblem`, and
@@ -13,6 +13,9 @@
   it: its take has an outcome, or another unit's take or the airlock's
   outcome extends the allow. It holds nothing for entries that aren't this
   unit's. `openChains` says how many it still holds.
+- On is_driver_version_check ^0.4.0 (was is_driver_release_check; its
+  `TakeNonce` is unchanged), is_logbook_client ^0.11.0 and
+  is_logbook_format ^0.5.0.
 
 ## 0.1.0
 

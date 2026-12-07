@@ -5,7 +5,7 @@ import 'dart:typed_data';
 
 import 'package:is_driver_unit_take_loop/is_driver_unit_take_loop.dart';
 import 'package:is_content_id/is_content_id.dart' show ObjectId;
-import 'package:is_driver_release_check/is_driver_release_check.dart'
+import 'package:is_driver_version_check/is_driver_version_check.dart'
     show TakeNonce;
 import 'package:is_logbook/is_logbook.dart';
 import 'package:is_logbook/service.dart';
@@ -108,8 +108,15 @@ void main() {
     dir = Directory('/tmp').createTempSync('at');
     service = await LogbookService.start(
       Logbook.open(Directory('${dir.path}/j')..createSync())!,
+      // A take follows a decision; an outcome follows a take, or the
+      // decision itself when the airlock ends it untaken.
       SenderTable.parse(
-        bytesOf('$me decision take outcome serving\nreads: $me *\n'),
+        bytesOf(
+          '$me decision take outcome serving\n'
+          'reads: $me *\n'
+          'extends: take decision\n'
+          'extends: outcome decision take\n',
+        ),
       ),
       File('${dir.path}/w.sock'),
       readSocket: File('${dir.path}/r.sock'),
@@ -293,7 +300,9 @@ void main() {
         'web-1',
         write: (kind, body, {previous}) async => kind == takeKind
             ? WriteResult.refused(
-                const RefusedWithoutDetail(RefusalWithoutDetail.notTheSlot),
+                const RefusedWithoutDetail(
+                  RefusalWithoutDetail.notInTheDriverUnit,
+                ),
               )
             : writer.write(kind, body, previous: previous),
       );
@@ -401,7 +410,9 @@ void main() {
           'web-1',
           write: (kind, body, {previous}) async => kind == takeKind
               ? WriteResult.refused(
-                  const RefusedWithoutDetail(RefusalWithoutDetail.notTheSlot),
+                  const RefusedWithoutDetail(
+                    RefusalWithoutDetail.notInTheDriverUnit,
+                  ),
                 )
               : writer.write(kind, body, previous: previous),
         );
@@ -483,7 +494,9 @@ void main() {
         'web-1',
         write: (kind, body, {previous}) async => kind == takeKind
             ? WriteResult.refused(
-                const RefusedWithoutDetail(RefusalWithoutDetail.notTheSlot),
+                const RefusedWithoutDetail(
+                  RefusalWithoutDetail.notInTheDriverUnit,
+                ),
               )
             : writer.write(kind, body, previous: previous),
       );
