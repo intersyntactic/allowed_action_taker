@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.2
+
+- Moved to is_driver_version_check ^0.5.0, on the 0.2 line (checked_json
+  ^0.5.0), so a driver locked to this line can resolve the version check
+  is_logbook 0.12.0 needs. The loop uses only its `TakeNonce`, which is
+  unchanged. Nothing else changed from 0.2.1.
+
 ## 0.2.1
 
 - A take or an outcome refused `taking-driver-process-alive` is sent again
