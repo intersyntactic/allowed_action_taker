@@ -12,7 +12,12 @@ import 'package:is_logbook/is_logbook.dart';
 import 'package:is_logbook/service.dart';
 import 'package:is_logbook_client/is_logbook_client.dart';
 import 'package:is_logbook_format/is_logbook_format.dart'
-    show Kind, RefusalWithoutDetail, RefusedKindForUser, RefusedWithoutDetail;
+    show
+        Kind,
+        RefusalWithoutDetail,
+        RefusedHole,
+        RefusedKindForUser,
+        RefusedWithoutDetail;
 import 'package:is_outcome_vocabulary/is_outcome_vocabulary.dart';
 import 'package:test/test.dart';
 
@@ -185,6 +190,7 @@ void main() {
     SubscribesToEntries? subscribe,
     Future<Outcome<String>> Function(String action)? perform,
     Future<void> Function(Duration delay)? wait,
+    Duration giveUpOnHoleAfter = const Duration(days: 1),
   }) {
     final performed = <String>[];
     final problems = <TakeLoopProblem>[];
@@ -198,6 +204,7 @@ void main() {
       },
       wait: wait ?? noWait,
       onProblem: problems.add,
+      giveUpOnHoleAfter: giveUpOnHoleAfter,
     );
     loops.add(loop);
     unawaited(loop.run());
@@ -308,22 +315,106 @@ void main() {
       expect(chain.last.kind, outcomeKind);
     });
 
-    test('refused: nothing is done', () async {
+    test('refused for good: reported, not sent again, nothing done', () async {
+      var sends = 0;
       final t = start(
         'web-1',
-        write: (kind, body, {previous}) async => kind == takeKind
-            ? WriteResult.refused(
-                const RefusedWithoutDetail(
-                  RefusalWithoutDetail.notInTheDriverUnit,
-                ),
-              )
-            : writer.write(kind, body, previous: previous),
+        write: (kind, body, {previous}) async {
+          if (kind != takeKind) {
+            return writer.write(kind, body, previous: previous);
+          }
+          sends++;
+          return WriteResult.refused(
+            const RefusedWithoutDetail(RefusalWithoutDetail.notInTheDriverUnit),
+          );
+        },
       );
       final d = await record(decisionKind, 'allow web write:post');
+      await eventually(() async => t.problems.isNotEmpty, 'a problem');
       await settle();
+      expect(sends, 1);
       expect(t.performed, isEmpty);
       expect(await chainAfter(d), isEmpty);
+      expect(
+        t.problems.single,
+        isA<TakeRefused>()
+            .having((p) => p.decision, 'decision', d)
+            .having(
+              (p) => p.refusal,
+              'refusal',
+              const RefusedWithoutDetail(
+                RefusalWithoutDetail.notInTheDriverUnit,
+              ),
+            ),
+      );
     });
+
+    test('refused for a reason that may heal: sent again', () async {
+      var sends = 0;
+      final t = start(
+        'web-1',
+        write: (kind, body, {previous}) async => kind == takeKind && sends++ < 2
+            ? WriteResult.refused(
+                const RefusedWithoutDetail(RefusalWithoutDetail.notYet),
+              )
+            : writer.write(kind, body, previous: previous),
+        wait: shortWait,
+      );
+      final d = await record(decisionKind, 'allow web write:post');
+      await chainOf(d, 2);
+      expect(sends, 3);
+      expect(t.performed, ['write:post']);
+      expect(t.problems, isEmpty);
+    });
+
+    test('refused for a hole that heals: sent again and acted on', () async {
+      var sends = 0;
+      late ObjectId d;
+      final t = start(
+        'web-1',
+        write: (kind, body, {previous}) async => kind == takeKind && sends++ < 2
+            ? WriteResult.refused(RefusedHole(d))
+            : writer.write(kind, body, previous: previous),
+        wait: shortWait,
+      );
+      d = await record(decisionKind, 'allow web write:post');
+      await chainOf(d, 2);
+      expect(sends, 3);
+      expect(t.performed, ['write:post']);
+      expect(t.problems, isEmpty);
+    });
+
+    test(
+      'refused for a hole that never heals: given up once the waits add up',
+      () async {
+        var sends = 0;
+        late ObjectId d;
+        final t = start(
+          'web-1',
+          write: (kind, body, {previous}) async {
+            if (kind != takeKind) {
+              return writer.write(kind, body, previous: previous);
+            }
+            sends++;
+            return WriteResult.refused(RefusedHole(d));
+          },
+          // Waits of 1s then 2s reach 3s, so the third hole gives up.
+          giveUpOnHoleAfter: const Duration(seconds: 3),
+        );
+        d = await record(decisionKind, 'allow web write:post');
+        await eventually(() async => t.problems.isNotEmpty, 'a problem');
+        await settle();
+        expect(sends, 3);
+        expect(t.performed, isEmpty);
+        expect(
+          t.problems.single,
+          isA<HoleNotHealed>()
+              .having((p) => p.previous, 'previous', d)
+              .having((p) => p.hole, 'hole', d)
+              .having((p) => p.waited, 'waited', const Duration(seconds: 3)),
+        );
+      },
+    );
 
     test(
       'refused while the unit\'s taking process is alive: sent again',
@@ -452,6 +543,35 @@ void main() {
         ),
       );
     });
+
+    test(
+      'an outcome refused for a hole that never heals is given up',
+      () async {
+        var outcomes = 0;
+        final t = start(
+          'web-1',
+          write: (kind, body, {previous}) async {
+            if (kind != outcomeKind) {
+              return writer.write(kind, body, previous: previous);
+            }
+            outcomes++;
+            return WriteResult.refused(RefusedHole(previous!));
+          },
+          giveUpOnHoleAfter: const Duration(seconds: 3),
+        );
+        final d = await record(decisionKind, 'allow web write:post');
+        final take = (await chainOf(d, 1)).single.id;
+        await eventually(() async => t.problems.isNotEmpty, 'a problem');
+        await settle();
+        expect(outcomes, 3);
+        expect(
+          t.problems.single,
+          isA<HoleNotHealed>()
+              .having((p) => p.previous, 'previous', take)
+              .having((p) => p.hole, 'hole', take),
+        );
+      },
+    );
   });
 
   group('the standing duty', () {
