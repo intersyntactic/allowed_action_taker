@@ -575,7 +575,12 @@ final class DriverUnitTakeLoop<A, O> {
       outcome = await perform(action);
     } on Exception catch (e) {
       onProblem(ActionFailed(take, e));
-      outcome = StoppedPartway(why: 'the driver threw: $e', done: null);
+      // Only the type: an exception's text may quote the action's input,
+      // and the outcome is read by more than this process.
+      outcome = StoppedPartway(
+        why: 'the driver threw ${e.runtimeType}',
+        done: null,
+      );
     }
     await _record(take, chain, action, outcome);
   }
