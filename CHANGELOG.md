@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.1
+
+- Moved to is_driver_version_check ^0.5.0, so a driver that reads its own
+  version with the new `UnitName` (the whole service name, and suit
+  drivers under `intersyntactic.slice`) can use this loop too. The loop
+  uses only its `TakeNonce`, which is unchanged.
+- Tests run against is_logbook ^0.11.0.
+
 ## 0.3.0
 
 - Moved to is_outcome_vocabulary ^0.3.0 and is_logbook_client ^0.12.0,
