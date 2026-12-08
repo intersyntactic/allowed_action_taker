@@ -2,7 +2,7 @@ name: is_driver_unit_take_loop
 description: >-
   Takes the airlock's allowed actions from the logbook for one driver unit,
   acts on each at most once per driver process, and records the outcome.
-version: 0.3.1
+version: 0.3.2
 repository: https://github.com/intersyntactic/driver_unit_take_loop
 
 environment:
