@@ -66,15 +66,16 @@ const stopRetryWaits = [
   Duration(seconds: 4),
 ];
 
-/// The absolute path of a unix socket: no NUL, and short enough for
-/// `sun_path` on Linux and macOS alike.
+/// The absolute path of a unix socket: no NUL, and short enough for this
+/// platform's `sun_path`.
 final class UnixSocketPath {
   const UnixSocketPath._(this.path);
 
   final String path;
 
-  /// macOS's `sun_path` holds 104 bytes, the terminating NUL included.
-  static const _longest = 103;
+  /// `sun_path` holds 104 bytes on macOS and 108 on Linux, the terminating
+  /// NUL included.
+  static final _longest = Platform.isMacOS ? 103 : 107;
 
   /// [path] as a socket path; null unless it is one.
   static UnixSocketPath? parse(String path) =>

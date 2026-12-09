@@ -13,6 +13,10 @@ final anEntry = ObjectId.of(Uint8List.fromList([1]));
 
 const run = '0123456789abcdef0123456789abcdef';
 
+/// The longest socket path `sun_path` holds: 103 bytes on macOS, 107 on
+/// Linux, where the drivers run.
+int longest(bool macOS) => macOS ? 103 : 107;
+
 final settings = {
   'DRIVER_NAME': 'web',
   'INVOCATION_ID': run,
@@ -170,7 +174,7 @@ void main() {
     for (final (why, path) in [
       ('relative', 'run/logbook/w.sock'),
       ('with a NUL', '/run/logbook/w\u0000.sock'),
-      ('longer than sun_path holds', '/${'a' * 103}'),
+      ('longer than sun_path holds', '/${'a' * (longest(Platform.isMacOS))}'),
     ]) {
       test('a socket path $why', () async {
         final sent = await stop({...settings, 'LOGBOOK_WRITE_SOCKET': path});
@@ -181,15 +185,18 @@ void main() {
     }
   });
 
-  test('a socket path of exactly 103 bytes is one', () async {
-    final path = '/${'a' * 102}';
-    final sent = await stop(
-      {...settings, 'LOGBOOK_WRITE_SOCKET': path},
-      answers: [written],
-    );
-    expect(sent.exit, StopHookExit.recorded);
-    expect(sent.writes.single.socket, path);
-  });
+  test(
+    'a socket path as long as this platform\'s sun_path holds is one',
+    () async {
+      final path = '/${'a' * (longest(Platform.isMacOS) - 1)}';
+      final sent = await stop(
+        {...settings, 'LOGBOOK_WRITE_SOCKET': path},
+        answers: [written],
+      );
+      expect(sent.exit, StopHookExit.recorded);
+      expect(sent.writes.single.socket, path);
+    },
+  );
 
   test('bin/stopped runs the exported main: every setting empty exits 78, '
       'and the reason reaches stderr', () async {

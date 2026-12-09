@@ -14,7 +14,8 @@
   allow that. Exits 0 once recorded, 1 when the logbook doesn't record it,
   and 78, before sending anything, when `DRIVER_NAME`, `INVOCATION_ID` or
   `LOGBOOK_WRITE_SOCKET` is missing, empty or malformed (the socket must be
-  an absolute path of at most 103 bytes with no NUL), or `SERVICE_RESULT`
+  an absolute path with no NUL that fits `sun_path`: 107 bytes on Linux,
+  103 on macOS), or `SERVICE_RESULT`
   is missing or empty.
   A driver ships it as its own `bin/stopped.dart`:
   `export 'package:is_driver_unit_take_loop/driver_process_stopped.dart'
