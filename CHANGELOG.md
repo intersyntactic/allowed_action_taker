@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.2
+
+- Moved to is_driver_version_check ^0.5.0, on the 0.2 line (checked_json
+  ^0.5.0), so a driver locked to this line can resolve the version check
+  is_logbook 0.12.0 needs. The loop uses only its `TakeNonce`, which is
+  unchanged.
+- When `perform` throws, the outcome written to the logbook names only
+  the exception's type (`the driver threw FileSystemException`), no longer
+  its text, which may quote the action's input. `ActionFailed` still
+  hands `onProblem` the whole exception, in this process. The same fix
+  as 0.3.2.
+
 ## 0.2.1
 
 - A take or an outcome refused `taking-driver-process-alive` is sent again

@@ -386,6 +386,22 @@ void main() {
       expect(t.problems.single, isA<ActionFailed>());
     });
 
+    test('a throwing driver\'s outcome names the exception\'s type, '
+        'never its text', () async {
+      start(
+        'web-1',
+        perform: (_) async =>
+            throw const FileSystemException('disk gone', '/secret/input'),
+      );
+      final d = await record(decisionKind, 'allow web write:post');
+      final chain = await chainOf(d, 2);
+      expect(utf8.decode(chain[1].body), isNot(contains('secret')));
+      expect(
+        (outcomeOf(chain[1]) as StoppedPartway<String>).why,
+        'the driver threw FileSystemException',
+      );
+    });
+
     test('the outcome is retried until the logbook answers', () async {
       var failures = 0;
       final t = start(
