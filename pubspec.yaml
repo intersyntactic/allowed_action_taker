@@ -1,18 +1,23 @@
 name: is_driver_unit_take_loop
 description: >-
   Takes the airlock's allowed actions from the logbook for one driver unit,
-  acts on each at most once per driver process, and records the outcome.
-version: 0.2.2
+  acts on each at most once per driver process, and records the outcome;
+  and records that a driver process stopped, as its unit's stop hook.
+version: 0.2.3
 repository: https://github.com/intersyntactic/driver_unit_take_loop
 
 environment:
   sdk: ^3.13.0
 
+executables:
+  stopped:
+
 dependencies:
+  is_airlock_api: ^0.34.0
   is_content_id: ^0.2.0
   is_driver_version_check: ^0.5.0
   is_logbook_client: ^0.11.0
-  is_logbook_format: ^0.5.0
+  is_logbook_format: ^0.5.2
   is_outcome_vocabulary: ^0.2.0
 
 dev_dependencies:
