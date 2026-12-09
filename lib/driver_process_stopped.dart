@@ -19,17 +19,19 @@ import 'package:is_airlock_api/is_airlock_api.dart'
 import 'package:is_logbook_client/is_logbook_client.dart';
 import 'package:is_logbook_format/is_logbook_format.dart' show DriverName, Kind;
 
-import 'is_driver_unit_take_loop.dart' show WritesEntry;
+import 'is_driver_unit_take_loop.dart' show WritesEntry, waitFor;
 
 /// How a stop hook ended, as its exit status.
 enum StopHookExit {
   /// The stop is recorded, now or by an earlier send of the same bytes.
   recorded(0),
 
-  /// The logbook didn't record it.
+  /// The logbook didn't record it, after every retry.
   notRecorded(1),
 
-  /// A setting is missing or malformed, so nothing was sent.
+  /// A setting is missing, empty or malformed, so nothing was sent. A
+  /// `SERVICE_RESULT` not in systemd's form is not one: it is recorded as
+  /// `unknown`.
   misconfigured(78);
 
   const StopHookExit(this.code);
@@ -39,8 +41,27 @@ enum StopHookExit {
 
 /// Records this run's stop from [Platform.environment], and exits with its
 /// [StopHookExit.code].
-Future<void> main() async =>
-    exit((await recordDriverProcessStopped(Platform.environment)).code);
+Future<void> main() async {
+  final outcome = await recordDriverProcessStopped(Platform.environment);
+  // `exit` doesn't wait for stderr, which under systemd is a pipe: without
+  // this the line saying why is lost when it matters.
+  try {
+    await stderr.flush();
+  } on Exception {
+    // The pipe is gone; the exit status still says it.
+  }
+  exit(outcome.code);
+}
+
+/// The waits between sends of the stop, after a send with no answer, a
+/// failed one, or a refusal that may heal: seven and a half seconds in all,
+/// well inside systemd's stop timeout.
+const stopRetryWaits = [
+  Duration(milliseconds: 500),
+  Duration(seconds: 1),
+  Duration(seconds: 2),
+  Duration(seconds: 4),
+];
 
 /// The logbook's writer on [socket].
 WritesEntry writeToLogbookAt(String socket) => LogbookWriter(socket).write;
@@ -49,11 +70,16 @@ WritesEntry writeToLogbookAt(String socket) => LogbookWriter(socket).write;
 void writeLineToStderr(String line) => stderr.writeln(line);
 
 /// Records the stop that [environment] describes. Every setting is checked
-/// before anything is sent.
+/// before anything is sent; an empty one counts as not set. The stop is the
+/// logbook's only word that the run ended, so a send that may yet land is
+/// sent again after each of [retryWaits]. It is the same bytes each time, so
+/// one that landed unanswered comes back as already recorded.
 Future<StopHookExit> recordDriverProcessStopped(
   Map<String, String> environment, {
   WritesEntry Function(String socket) writerFor = writeToLogbookAt,
   void Function(String line) report = writeLineToStderr,
+  Future<void> Function(Duration delay) wait = waitFor,
+  List<Duration> retryWaits = stopRetryWaits,
 }) async {
   StopHookExit misconfigured(String why) {
     report('driver process stopped: $why');
@@ -65,10 +91,14 @@ Future<StopHookExit> recordDriverProcessStopped(
     return StopHookExit.notRecorded;
   }
 
-  final name = environment['DRIVER_NAME'];
-  final id = environment['INVOCATION_ID'];
-  final given = environment['SERVICE_RESULT'];
-  final socket = environment['LOGBOOK_WRITE_SOCKET'];
+  String? setting(String name) => switch (environment[name]) {
+    null || '' => null,
+    final value => value,
+  };
+  final name = setting('DRIVER_NAME');
+  final id = setting('INVOCATION_ID');
+  final given = setting('SERVICE_RESULT');
+  final socket = setting('LOGBOOK_WRITE_SOCKET');
   if (name == null) return misconfigured('DRIVER_NAME is not set');
   if (id == null) return misconfigured('INVOCATION_ID is not set');
   if (given == null) return misconfigured('SERVICE_RESULT is not set');
@@ -92,17 +122,23 @@ Future<StopHookExit> recordDriverProcessStopped(
     run: run,
     result: result,
   );
-  switch (await writerFor(socket)(
-    Kind.driverProcessStopped,
-    stopped.toEntryBody(),
-  )) {
-    case Written() || AlreadyRecorded():
-      return StopHookExit.recorded;
-    case NotTip(:final tip):
-      return notRecorded('the logbook answered not-the-tip (${tip.hex})');
-    case WriteRefused(:final refusal):
-      return notRecorded('refused ${refusal.why}');
-    case WriteFailed(:final why) || Unanswered(:final why):
-      return notRecorded(why);
+  final write = writerFor(socket);
+  final body = stopped.toEntryBody();
+  for (var attempt = 0; ; attempt++) {
+    final String why;
+    switch (await write(Kind.driverProcessStopped, body)) {
+      case Written() || AlreadyRecorded():
+        return StopHookExit.recorded;
+      case NotTip(:final tip):
+        return notRecorded('the logbook answered not-the-tip (${tip.hex})');
+      case WriteRefused(:final refusal) when !refusal.retryLater:
+        return notRecorded('refused ${refusal.why}');
+      case WriteRefused(:final refusal):
+        why = 'refused ${refusal.why}';
+      case WriteFailed(why: final failed) || Unanswered(why: final failed):
+        why = failed;
+    }
+    if (attempt == retryWaits.length) return notRecorded(why);
+    await wait(retryWaits[attempt]);
   }
 }

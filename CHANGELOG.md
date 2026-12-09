@@ -7,8 +7,12 @@
   (is_airlock_api's `DriverProcessStopped`) for `DRIVER_NAME`, the run in
   `INVOCATION_ID` and systemd's `SERVICE_RESULT`, to
   `LOGBOOK_WRITE_SOCKET`. A result not in systemd's form is recorded as
-  `unknown`. Exits 0 once recorded, 1 when the logbook doesn't record it,
-  and 78 when a setting is missing or malformed, before sending anything.
+  `unknown`. A send with no answer, a failed one, or a refusal that may
+  heal is sent again, four times over seven and a half seconds. Exits 0
+  once recorded, 1 when the logbook doesn't record it, and 78, before
+  sending anything, when `DRIVER_NAME`, `INVOCATION_ID` or
+  `LOGBOOK_WRITE_SOCKET` is missing, empty or malformed, or
+  `SERVICE_RESULT` is missing or empty.
   A driver ships it as its own `bin/stopped.dart`:
   `export 'package:is_driver_unit_take_loop/driver_process_stopped.dart'
   show main;`, and its unit runs that as `ExecStopPost=`. It runs as the
