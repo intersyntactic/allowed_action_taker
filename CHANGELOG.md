@@ -6,6 +6,25 @@
   the exception's type (`the driver threw FileSystemException`), no longer
   its text, which may quote the action's input. `ActionFailed` still
   hands `onProblem` the whole exception, in this process.
+- New: `package:is_driver_unit_take_loop/driver_process_stopped.dart`,
+  the driver unit's stop hook, the same as 0.2.3's on this line. Its
+  `main` writes `driver-process-stopped` (is_airlock_api's
+  `DriverProcessStopped`) for `DRIVER_NAME`, the run in `INVOCATION_ID`
+  and systemd's `SERVICE_RESULT`, to `LOGBOOK_WRITE_SOCKET`. A result not
+  in systemd's form is recorded as `unknown`. A send with no answer, a
+  failed one, or a refusal that may heal is sent again, four times with
+  7.5 seconds of waits between. With is_logbook_client's 10-second answer
+  timeout on each of the five sends, the hook can take 57.5 seconds, so
+  the unit's `TimeoutStopSec` must allow that. Exits 0 once recorded, 1
+  when the logbook doesn't record it, and 78, before sending anything,
+  when `DRIVER_NAME`, `INVOCATION_ID` or `LOGBOOK_WRITE_SOCKET` is
+  missing, empty or malformed (the socket must be an absolute path with no
+  NUL that fits `sun_path`: 107 bytes on Linux, 103 on macOS), or
+  `SERVICE_RESULT` is missing or empty. A driver ships it as its own
+  `bin/stopped.dart`:
+  `export 'package:is_driver_unit_take_loop/driver_process_stopped.dart'
+  show main;`, and its unit runs that as `ExecStopPost=`.
+- Depends on is_airlock_api ^0.38.0 and is_logbook_format ^0.5.2.
 
 ## 0.3.1
 
