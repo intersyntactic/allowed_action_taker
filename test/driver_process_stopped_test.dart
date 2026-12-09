@@ -40,7 +40,11 @@ Future<Sent> stop(
   final exit = await recordDriverProcessStopped(
     environment,
     writerFor: (socket) => (kind, body, {previous}) async {
-      writes.add((socket: socket, kind: kind, body: Uint8List.fromList(body)));
+      writes.add((
+        socket: socket.path,
+        kind: kind,
+        body: Uint8List.fromList(body),
+      ));
       return answers[writes.length - 1 < answers.length
           ? writes.length - 1
           : answers.length - 1];
@@ -162,6 +166,29 @@ void main() {
       expect(sent.exit, StopHookExit.misconfigured);
       expect(sent.writes, isEmpty);
     });
+
+    for (final (why, path) in [
+      ('relative', 'run/logbook/w.sock'),
+      ('with a NUL', '/run/logbook/w\u0000.sock'),
+      ('longer than sun_path holds', '/${'a' * 103}'),
+    ]) {
+      test('a socket path $why', () async {
+        final sent = await stop({...settings, 'LOGBOOK_WRITE_SOCKET': path});
+        expect(sent.exit, StopHookExit.misconfigured);
+        expect(sent.writes, isEmpty);
+        expect(sent.reports.single, contains('not an absolute socket path'));
+      });
+    }
+  });
+
+  test('a socket path of exactly 103 bytes is one', () async {
+    final path = '/${'a' * 102}';
+    final sent = await stop(
+      {...settings, 'LOGBOOK_WRITE_SOCKET': path},
+      answers: [written],
+    );
+    expect(sent.exit, StopHookExit.recorded);
+    expect(sent.writes.single.socket, path);
   });
 
   test('bin/stopped runs the exported main: every setting empty exits 78, '

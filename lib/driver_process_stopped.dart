@@ -12,6 +12,7 @@
 /// driver, which is why it runs as the driver and not as infra.
 library;
 
+import 'dart:convert' show utf8;
 import 'dart:io';
 
 import 'package:is_airlock_api/is_airlock_api.dart'
@@ -54,8 +55,10 @@ Future<void> main() async {
 }
 
 /// The waits between sends of the stop, after a send with no answer, a
-/// failed one, or a refusal that may heal: seven and a half seconds in all,
-/// well inside systemd's stop timeout.
+/// failed one, or a refusal that may heal: seven and a half seconds of
+/// waiting. Each of the five sends can also wait for the writer's own answer
+/// timeout (ten seconds in is_logbook_client 0.11), so the hook can take
+/// 57.5 seconds; the unit's `TimeoutStopSec` must allow that.
 const stopRetryWaits = [
   Duration(milliseconds: 500),
   Duration(seconds: 1),
@@ -63,8 +66,31 @@ const stopRetryWaits = [
   Duration(seconds: 4),
 ];
 
+/// The absolute path of a unix socket: no NUL, and short enough for
+/// `sun_path` on Linux and macOS alike.
+final class UnixSocketPath {
+  const UnixSocketPath._(this.path);
+
+  final String path;
+
+  /// macOS's `sun_path` holds 104 bytes, the terminating NUL included.
+  static const _longest = 103;
+
+  /// [path] as a socket path; null unless it is one.
+  static UnixSocketPath? parse(String path) =>
+      path.startsWith('/') &&
+          !path.contains('\u0000') &&
+          utf8.encode(path).length <= _longest
+      ? UnixSocketPath._(path)
+      : null;
+
+  @override
+  String toString() => path;
+}
+
 /// The logbook's writer on [socket].
-WritesEntry writeToLogbookAt(String socket) => LogbookWriter(socket).write;
+WritesEntry writeToLogbookAt(UnixSocketPath socket) =>
+    LogbookWriter(socket.path).write;
 
 /// Writes `line` to stderr.
 void writeLineToStderr(String line) => stderr.writeln(line);
@@ -76,7 +102,7 @@ void writeLineToStderr(String line) => stderr.writeln(line);
 /// one that landed unanswered comes back as already recorded.
 Future<StopHookExit> recordDriverProcessStopped(
   Map<String, String> environment, {
-  WritesEntry Function(String socket) writerFor = writeToLogbookAt,
+  WritesEntry Function(UnixSocketPath socket) writerFor = writeToLogbookAt,
   void Function(String line) report = writeLineToStderr,
   Future<void> Function(Duration delay) wait = waitFor,
   List<Duration> retryWaits = stopRetryWaits,
@@ -98,15 +124,19 @@ Future<StopHookExit> recordDriverProcessStopped(
   final name = setting('DRIVER_NAME');
   final id = setting('INVOCATION_ID');
   final given = setting('SERVICE_RESULT');
-  final socket = setting('LOGBOOK_WRITE_SOCKET');
+  final path = setting('LOGBOOK_WRITE_SOCKET');
   if (name == null) return misconfigured('DRIVER_NAME is not set');
   if (id == null) return misconfigured('INVOCATION_ID is not set');
   if (given == null) return misconfigured('SERVICE_RESULT is not set');
-  if (socket == null) return misconfigured('LOGBOOK_WRITE_SOCKET is not set');
+  if (path == null) return misconfigured('LOGBOOK_WRITE_SOCKET is not set');
   final driver = DriverName.parse(name);
   if (driver == null) return misconfigured('DRIVER_NAME is not a driver name');
   final run = UnitRun.parse(id);
   if (run == null) return misconfigured('INVOCATION_ID is not a run id');
+  final socket = UnixSocketPath.parse(path);
+  if (socket == null) {
+    return misconfigured('LOGBOOK_WRITE_SOCKET is not an absolute socket path');
+  }
   // Recorded whatever systemd reports: a refused result would leave the
   // run's work waiting for the next run.
   var result = ServiceResult.parse(given);

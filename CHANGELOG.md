@@ -8,11 +8,14 @@
   `INVOCATION_ID` and systemd's `SERVICE_RESULT`, to
   `LOGBOOK_WRITE_SOCKET`. A result not in systemd's form is recorded as
   `unknown`. A send with no answer, a failed one, or a refusal that may
-  heal is sent again, four times over seven and a half seconds. Exits 0
-  once recorded, 1 when the logbook doesn't record it, and 78, before
-  sending anything, when `DRIVER_NAME`, `INVOCATION_ID` or
-  `LOGBOOK_WRITE_SOCKET` is missing, empty or malformed, or
-  `SERVICE_RESULT` is missing or empty.
+  heal is sent again, four times with 7.5 seconds of waits between. With
+  is_logbook_client's 10-second answer timeout on each of the five sends,
+  the hook can take 57.5 seconds, so the unit's `TimeoutStopSec` must
+  allow that. Exits 0 once recorded, 1 when the logbook doesn't record it,
+  and 78, before sending anything, when `DRIVER_NAME`, `INVOCATION_ID` or
+  `LOGBOOK_WRITE_SOCKET` is missing, empty or malformed (the socket must be
+  an absolute path of at most 103 bytes with no NUL), or `SERVICE_RESULT`
+  is missing or empty.
   A driver ships it as its own `bin/stopped.dart`:
   `export 'package:is_driver_unit_take_loop/driver_process_stopped.dart'
   show main;`, and its unit runs that as `ExecStopPost=`. It runs as the
