@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.3
+
+- Moved to is_airlock_api ^0.39.0, the airlock's crash-loop fix. This
+  package uses only its `DriverProcessStopped`, which is unchanged.
+
 ## 0.3.2
 
 - When `perform` throws, the outcome written to the logbook names only
