@@ -17,7 +17,12 @@ import 'package:is_driver_version_check/is_driver_version_check.dart'
     show TakeNonce;
 import 'package:is_logbook_client/is_logbook_client.dart';
 import 'package:is_logbook_format/is_logbook_format.dart'
-    show Kind, RefusedHole, WriteRefusal;
+    show
+        Kind,
+        RefusalWithoutDetail,
+        RefusedHole,
+        RefusedWithoutDetail,
+        WriteRefusal;
 import 'package:is_outcome_vocabulary/is_outcome_vocabulary.dart';
 
 /// An entry to write: its kind and its body, after the logbook's header.
@@ -252,13 +257,14 @@ final class _Chain<A> {
 /// - written, or already recorded (the same bytes, so this process's
 ///   earlier send landed and its answer was lost): act.
 /// - not the tip: another take or the airlock's outcome came first. Drop it.
-/// - no answer, failed, or refused for a reason that may heal
-///   ([WriteRefusal.retryLater], such as the unit's driver process that
-///   took the chain still being alive): send again after a wait, until the
-///   allow is extended. A refusal for a hole in the chain is sent again
-///   only until its waits add up to [giveUpOnHoleAfter], then reported as
-///   [HoleNotHealed].
-/// - refused for good: reported as [TakeRefused], and not sent again.
+/// - no answer, failed, or refused because the unit's driver process that
+///   took the chain is still alive: send again after a wait, until the
+///   allow is extended.
+/// - refused for a hole in the chain: sent again the same way, but only
+///   until its waits add up to [giveUpOnHoleAfter], then reported as
+///   [HoleNotHealed]. The hole may be this process's own half-landed take.
+/// - refused for any other reason: reported as [TakeRefused], and not sent
+///   again.
 ///
 /// The subscription settles every answer that was lost or ambiguous: when a
 /// take with this process's nonce appears and this process hasn't acted on
@@ -560,10 +566,16 @@ final class DriverUnitTakeLoop<A, O extends Object> {
             return onProblem(HoleNotHealed(decision, entry, atHole));
           }
           atHole += delay;
-        case WriteRefused(:final refusal) when !refusal.retryLater:
-          return onProblem(TakeRefused(decision, refusal));
-        case WriteFailed() || Unanswered() || WriteRefused():
+        case WriteFailed() ||
+            Unanswered() ||
+            WriteRefused(
+              refusal: RefusedWithoutDetail(
+                reason: RefusalWithoutDetail.takingDriverProcessAlive,
+              ),
+            ):
           break;
+        case WriteRefused(:final refusal):
+          return onProblem(TakeRefused(decision, refusal));
       }
       await _pause(delay);
       delay = _next(delay);
@@ -633,8 +645,9 @@ final class DriverUnitTakeLoop<A, O extends Object> {
   /// Writes [outcome] after [take]: once, then retried until the logbook
   /// answers, the outcome appears, or the loop closes. The same bytes
   /// already recorded is success; not the tip means another outcome came
-  /// first, which is as true. A refusal that may heal is retried too, a hole
-  /// only for [giveUpOnHoleAfter]; any other refusal is final.
+  /// first, which is as true. A refusal because the driver process that took
+  /// the chain is alive is retried too, and a hole for [giveUpOnHoleAfter];
+  /// any other refusal is final.
   Future<void> _record(
     ObjectId take,
     _Chain<A> chain,
@@ -654,10 +667,16 @@ final class DriverUnitTakeLoop<A, O extends Object> {
             return onProblem(HoleNotHealed(take, hole, atHole));
           }
           atHole += delay;
-        case WriteRefused(:final refusal) when !refusal.retryLater:
-          return onProblem(OutcomeRefused(take, refusal));
-        case WriteFailed() || Unanswered() || WriteRefused():
+        case WriteFailed() ||
+            Unanswered() ||
+            WriteRefused(
+              refusal: RefusedWithoutDetail(
+                reason: RefusalWithoutDetail.takingDriverProcessAlive,
+              ),
+            ):
           break;
+        case WriteRefused(:final refusal):
+          return onProblem(OutcomeRefused(take, refusal));
       }
       if (done()) return;
       await _pause(delay);

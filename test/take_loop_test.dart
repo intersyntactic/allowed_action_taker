@@ -349,23 +349,40 @@ void main() {
       );
     });
 
-    test('refused for a reason that may heal: sent again', () async {
-      var sends = 0;
-      final t = start(
-        'web-1',
-        write: (kind, body, {previous}) async => kind == takeKind && sends++ < 2
-            ? WriteResult.refused(
+    test(
+      'refused not-yet: final, though the format says it may heal',
+      () async {
+        var sends = 0;
+        final t = start(
+          'web-1',
+          write: (kind, body, {previous}) async {
+            if (kind != takeKind) {
+              return writer.write(kind, body, previous: previous);
+            }
+            sends++;
+            return WriteResult.refused(
+              const RefusedWithoutDetail(RefusalWithoutDetail.notYet),
+            );
+          },
+          wait: shortWait,
+        );
+        final d = await record(decisionKind, 'allow web write:post');
+        await eventually(() async => t.problems.isNotEmpty, 'a problem');
+        await settle();
+        expect(sends, 1);
+        expect(t.performed, isEmpty);
+        expect(
+          t.problems.single,
+          isA<TakeRefused>()
+              .having((p) => p.decision, 'decision', d)
+              .having(
+                (p) => p.refusal,
+                'refusal',
                 const RefusedWithoutDetail(RefusalWithoutDetail.notYet),
-              )
-            : writer.write(kind, body, previous: previous),
-        wait: shortWait,
-      );
-      final d = await record(decisionKind, 'allow web write:post');
-      await chainOf(d, 2);
-      expect(sends, 3);
-      expect(t.performed, ['write:post']);
-      expect(t.problems, isEmpty);
-    });
+              ),
+        );
+      },
+    );
 
     test('refused for a hole that heals: sent again and acted on', () async {
       var sends = 0;

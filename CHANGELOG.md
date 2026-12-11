@@ -2,14 +2,15 @@
 
 ## Unreleased
 
-- A take or an outcome refused for any reason the logbook says may heal
-  (`WriteRefusal.retryLater`, is_logbook_format ^0.5.2) is sent again after
-  a wait. Before, only `taking-driver-process-alive` was; `not-yet` and
-  `hole` were dropped as final.
-- A write refused for a `hole` in its chain is sent again only until its
-  waits add up to `giveUpOnHoleAfter`, a new constructor parameter, a day
-  by default. Then it is reported as `HoleNotHealed` and not sent again: a
-  hole heals only when someone resends the missing bytes.
+- A take or an outcome refused for a `hole` in its chain is sent again after
+  a wait, where it was dropped as final, but only until its waits add up to
+  `giveUpOnHoleAfter`, a new constructor parameter, a day by default. Then
+  it is reported as `HoleNotHealed` and not sent again: a hole heals only
+  when someone resends the missing bytes.
+- The refusals sent again are named here (`taking-driver-process-alive` and
+  `hole`), not read from is_logbook_format's `WriteRefusal.retryLater`, so a
+  new format version can't change what this loop resends. `not-yet` stays
+  final: a take loop never writes what it refuses.
 - Breaking: a take refused for good is reported as `TakeRefused`, where it
   was dropped silently. `TakeRefused` and `HoleNotHealed` are new
   `TakeLoopProblem` subtypes, so an exhaustive switch over it needs both.
