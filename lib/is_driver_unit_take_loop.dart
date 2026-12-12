@@ -68,7 +68,9 @@ sealed class TakeLoopProblem {
   const TakeLoopProblem();
 }
 
-/// The logbook refused [take]'s outcome for good; [refusal] is its answer.
+/// The logbook answered a send of [take]'s outcome with [refusal], a
+/// refusal that is final, so the outcome is not sent again. The answer is
+/// about that send: an earlier send whose answer was lost may have landed.
 final class OutcomeRefused extends TakeLoopProblem {
   const OutcomeRefused(this.take, this.refusal);
 
@@ -79,10 +81,11 @@ final class OutcomeRefused extends TakeLoopProblem {
   String toString() => 'outcome of take ${take.hex} refused: ${refusal.why}';
 }
 
-/// The logbook refused this unit's take of [decision] for good; [refusal]
-/// is its answer, and the take is not sent again. A take sent earlier whose
-/// answer was lost may still have landed: if so the subscription shows it,
-/// and the loop acts on it.
+/// The logbook answered a send of this unit's take of [decision] with
+/// [refusal], a refusal that is final, so the take is not sent again. The
+/// answer is about that send, not the take: an earlier send whose answer
+/// was lost may have landed, and then the subscription shows the take and
+/// the loop acts on it as usual.
 final class TakeRefused extends TakeLoopProblem {
   const TakeRefused(this.decision, this.refusal);
 
@@ -94,19 +97,20 @@ final class TakeRefused extends TakeLoopProblem {
       'take of decision ${decision.hex} refused: ${refusal.why}';
 }
 
-/// A write after [previous] was refused because its chain is missing
-/// [hole]'s bytes, and was sent again for [waited] without the hole
-/// healing; the loop has stopped sending it.
+/// This unit's take of [decision] was refused because [hole]'s bytes are
+/// lost, and was sent again for [waited] without the hole healing; the
+/// loop has stopped sending it. Nothing had run, so a later driver process
+/// may still take the allow.
 final class HoleNotHealed extends TakeLoopProblem {
-  const HoleNotHealed(this.previous, this.hole, this.waited);
+  const HoleNotHealed(this.decision, this.hole, this.waited);
 
-  final ObjectId previous;
+  final ObjectId decision;
   final ObjectId hole;
   final Duration waited;
 
   @override
   String toString() =>
-      'gave up writing after ${previous.hex}: hole ${hole.hex} not healed '
+      'gave up taking decision ${decision.hex}: hole ${hole.hex} not healed '
       'in $waited';
 }
 
@@ -261,7 +265,7 @@ final class _Chain<A> {
 ///   took the chain is still alive: send again after a wait, until the
 ///   allow is extended.
 /// - refused for a hole in the chain: sent again the same way, but only
-///   while its waits stay within [giveUpOnHoleAfter], then reported as
+///   for [giveUpOnHoleAfter] of waits, then reported as
 ///   [HoleNotHealed]. The hole is another entry whose bytes are lost, and
 ///   it heals when that entry's writer sends them again: a send of the
 ///   lost bytes themselves heals, and is never refused for a hole.
@@ -307,10 +311,10 @@ final class DriverUnitTakeLoop<A, O extends Object> {
   final Future<void> Function(Duration delay) wait;
   final void Function(TakeLoopProblem problem) onProblem;
 
-  /// How long one take or outcome refused for a hole in its chain is sent
-  /// again, counted in the waits between sends that followed a hole: no
-  /// wait takes the total past it. A hole heals only when someone resends
-  /// the missing bytes, which may never happen.
+  /// How long one take refused for a hole is sent again, counted in the
+  /// waits that followed a hole: the last is shortened to end on the limit.
+  /// A hole heals only when its writer resends the missing bytes, which may
+  /// never happen. An outcome is sent again with no limit.
   final Duration giveUpOnHoleAfter;
 
   /// Chains not yet closed, by decision. A chain is dropped as it closes,
@@ -558,16 +562,21 @@ final class DriverUnitTakeLoop<A, O extends Object> {
     var delay = _firstWait;
     var atHole = Duration.zero;
     while (!_closed && !chain.extended) {
+      var pause = delay;
       switch (await write(take.kind, take.body, previous: decision)) {
         case Written(:final entry) || AlreadyRecorded(:final entry):
           return _act(entry, chain);
         case NotTip():
           return;
         case WriteRefused(refusal: RefusedHole(:final entry)):
-          if (atHole + delay > giveUpOnHoleAfter) {
+          final left = giveUpOnHoleAfter - atHole;
+          if (left <= Duration.zero) {
             return onProblem(HoleNotHealed(decision, entry, atHole));
           }
-          atHole += delay;
+          // Waits for holes get the whole limit, however long the backoff
+          // grew before them.
+          if (left < pause) pause = left;
+          atHole += pause;
         case WriteFailed() ||
             Unanswered() ||
             WriteRefused(
@@ -579,7 +588,7 @@ final class DriverUnitTakeLoop<A, O extends Object> {
         case WriteRefused(:final refusal):
           return onProblem(TakeRefused(decision, refusal));
       }
-      await _pause(delay);
+      await _pause(pause);
       delay = _next(delay);
     }
   }
@@ -648,8 +657,9 @@ final class DriverUnitTakeLoop<A, O extends Object> {
   /// answers, the outcome appears, or the loop closes. The same bytes
   /// already recorded is success; not the tip means another outcome came
   /// first, which is as true. A refusal because the driver process that took
-  /// the chain is alive is retried too, and a hole for [giveUpOnHoleAfter];
-  /// any other refusal is final.
+  /// the chain is alive, or for a hole, is retried too, with no limit: the
+  /// action has run, and this process alone holds what it did. Any other
+  /// refusal is final.
   Future<void> _record(
     ObjectId take,
     _Chain<A> chain,
@@ -658,23 +668,18 @@ final class DriverUnitTakeLoop<A, O extends Object> {
   ) async {
     final entry = entries.outcome(action, outcome);
     var delay = _firstWait;
-    var atHole = Duration.zero;
     bool done() => _closed || chain.finished;
     while (true) {
       switch (await write(entry.kind, entry.body, previous: take)) {
         case Written() || AlreadyRecorded() || NotTip():
           return;
-        case WriteRefused(refusal: RefusedHole(entry: final hole)):
-          if (atHole + delay > giveUpOnHoleAfter) {
-            return onProblem(HoleNotHealed(take, hole, atHole));
-          }
-          atHole += delay;
         case WriteFailed() ||
             Unanswered() ||
             WriteRefused(
-              refusal: RefusedWithoutDetail(
-                reason: RefusalWithoutDetail.takingDriverProcessAlive,
-              ),
+              refusal: RefusedHole() ||
+                  RefusedWithoutDetail(
+                    reason: RefusalWithoutDetail.takingDriverProcessAlive,
+                  ),
             ):
           break;
         case WriteRefused(:final refusal):

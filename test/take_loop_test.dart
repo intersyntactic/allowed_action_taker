@@ -405,7 +405,7 @@ void main() {
       'refused for a hole that never heals: given up once the waits add up',
       () async {
         var sends = 0;
-        late ObjectId d;
+        final lost = ObjectId.of(Uint8List.fromList(utf8.encode('lost')));
         final t = start(
           'web-1',
           write: (kind, body, {previous}) async {
@@ -413,12 +413,12 @@ void main() {
               return writer.write(kind, body, previous: previous);
             }
             sends++;
-            return WriteResult.refused(RefusedHole(d));
+            return WriteResult.refused(RefusedHole(lost));
           },
           // Waits of 1s then 2s reach 3s, so the third hole gives up.
           giveUpOnHoleAfter: const Duration(seconds: 3),
         );
-        d = await record(decisionKind, 'allow web write:post');
+        final d = await record(decisionKind, 'allow web write:post');
         await eventually(() async => t.problems.isNotEmpty, 'a problem');
         await settle();
         expect(sends, 3);
@@ -426,40 +426,69 @@ void main() {
         expect(
           t.problems.single,
           isA<HoleNotHealed>()
-              .having((p) => p.previous, 'previous', d)
-              .having((p) => p.hole, 'hole', d)
+              .having((p) => p.decision, 'decision', d)
+              .having((p) => p.hole, 'hole', lost)
               .having((p) => p.waited, 'waited', const Duration(seconds: 3)),
         );
       },
     );
 
+    test('a hole\'s last wait is shortened to end on the limit', () async {
+      var sends = 0;
+      final lost = ObjectId.of(Uint8List.fromList(utf8.encode('lost')));
+      final t = start(
+        'web-1',
+        write: (kind, body, {previous}) async {
+          if (kind != takeKind) {
+            return writer.write(kind, body, previous: previous);
+          }
+          sends++;
+          return WriteResult.refused(RefusedHole(lost));
+        },
+        // A wait of 1s, then 0.5s rather than 2s.
+        giveUpOnHoleAfter: const Duration(milliseconds: 1500),
+      );
+      await record(decisionKind, 'allow web write:post');
+      await eventually(() async => t.problems.isNotEmpty, 'a problem');
+      await settle();
+      expect(sends, 3);
+      expect(
+        t.problems.single,
+        isA<HoleNotHealed>().having(
+          (p) => p.waited,
+          'waited',
+          const Duration(milliseconds: 1500),
+        ),
+      );
+    });
+
     test(
-      'a hole is given up before a wait that would pass the limit',
+      'a hole after a long backoff still gets its whole limit of waits',
       () async {
         var sends = 0;
-        late ObjectId d;
+        final lost = ObjectId.of(Uint8List.fromList(utf8.encode('lost')));
         final t = start(
           'web-1',
           write: (kind, body, {previous}) async {
             if (kind != takeKind) {
               return writer.write(kind, body, previous: previous);
             }
-            sends++;
-            return WriteResult.refused(RefusedHole(d));
+            // Waits of 1s, 2s and 4s grow the backoff to 8s before a hole.
+            if (++sends <= 3) return const Unanswered('lost');
+            return WriteResult.refused(RefusedHole(lost));
           },
-          // A wait of 1s fits; the next, 2s, would reach 3s.
           giveUpOnHoleAfter: const Duration(milliseconds: 1500),
         );
-        d = await record(decisionKind, 'allow web write:post');
+        await record(decisionKind, 'allow web write:post');
         await eventually(() async => t.problems.isNotEmpty, 'a problem');
         await settle();
-        expect(sends, 2);
+        expect(sends, 5);
         expect(
           t.problems.single,
           isA<HoleNotHealed>().having(
             (p) => p.waited,
             'waited',
-            const Duration(seconds: 1),
+            const Duration(milliseconds: 1500),
           ),
         );
       },
@@ -594,32 +623,24 @@ void main() {
     });
 
     test(
-      'an outcome refused for a hole that never heals is given up',
+      'an outcome refused for a hole is sent until it heals, past the limit',
       () async {
         var outcomes = 0;
+        final lost = ObjectId.of(Uint8List.fromList(utf8.encode('lost')));
         final t = start(
           'web-1',
-          write: (kind, body, {previous}) async {
-            if (kind != outcomeKind) {
-              return writer.write(kind, body, previous: previous);
-            }
-            outcomes++;
-            return WriteResult.refused(RefusedHole(previous!));
-          },
+          write: (kind, body, {previous}) async =>
+              kind == outcomeKind && ++outcomes <= 4
+              ? WriteResult.refused(RefusedHole(lost))
+              // Waits of 1s, 2s, 4s and 8s pass the 3s limit for takes.
+              : writer.write(kind, body, previous: previous),
           giveUpOnHoleAfter: const Duration(seconds: 3),
         );
         final d = await record(decisionKind, 'allow web write:post');
-        final take = (await chainOf(d, 1)).single.id;
-        await eventually(() async => t.problems.isNotEmpty, 'a problem');
-        await settle();
-        expect(outcomes, 3);
-        expect(
-          t.problems.single,
-          isA<HoleNotHealed>()
-              .having((p) => p.previous, 'previous', take)
-              .having((p) => p.hole, 'hole', take)
-              .having((p) => p.waited, 'waited', const Duration(seconds: 3)),
-        );
+        await chainOf(d, 2);
+        expect(outcomes, 5);
+        expect(t.performed, ['write:post']);
+        expect(t.problems, isEmpty);
       },
     );
   });
