@@ -97,9 +97,10 @@ final class TakeRefused extends TakeLoopProblem {
       'take of decision ${decision.hex} refused: ${refusal.why}';
 }
 
-/// This unit's take of [decision] was refused because [hole]'s bytes are
-/// lost, and was sent again for [waited] without the hole healing; the
-/// loop has stopped sending it. Nothing had run, so a later driver process
+/// This unit's take of [decision] was refused for holes, entries whose
+/// bytes are lost, and was sent again for [waited] of waits across all of
+/// them; the loop has stopped sending it. [hole] is the one the last
+/// refusal named. Nothing had run, so a later driver process
 /// may still take the allow.
 final class HoleNotHealed extends TakeLoopProblem {
   const HoleNotHealed(this.decision, this.hole, this.waited);
