@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- A take or an outcome refused for a `hole` in its chain is sent again after
+  a wait, where it was dropped as final: a hole heals when its writer
+  resends the missing bytes. An outcome is sent until the loop closes, since
+  its action has run. A take is sent for `giveUpOnHoleAfter` of waits, a new
+  constructor parameter, a day by default, then reported as `HoleNotHealed`.
+- The refusals sent again are named here (`taking-driver-process-alive` and
+  `hole`), not read from is_logbook_format's `WriteRefusal.retryLater`, so a
+  new format version can't change what this loop resends. `not-yet` stays
+  final: a take loop never writes what it refuses.
+- Breaking: a send of a take answered with a final refusal is reported as
+  `TakeRefused`, where it was dropped silently. `TakeRefused` and `HoleNotHealed` are new
+  `TakeLoopProblem` subtypes, so an exhaustive switch over it needs both.
+
 ## 0.3.3
 
 - Moved to is_airlock_api ^0.39.0, the airlock's crash-loop fix. This
