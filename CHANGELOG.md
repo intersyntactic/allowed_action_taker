@@ -3,10 +3,10 @@
 ## Unreleased
 
 - A take or an outcome refused for a `hole` in its chain is sent again after
-  a wait, where it was dropped as final, but only until its waits add up to
+  a wait, where it was dropped as final, but only while its waits stay within
   `giveUpOnHoleAfter`, a new constructor parameter, a day by default. Then
   it is reported as `HoleNotHealed` and not sent again: a hole heals only
-  when someone resends the missing bytes.
+  when its writer resends the missing bytes.
 - The refusals sent again are named here (`taking-driver-process-alive` and
   `hole`), not read from is_logbook_format's `WriteRefusal.retryLater`, so a
   new format version can't change what this loop resends. `not-yet` stays

@@ -261,8 +261,10 @@ final class _Chain<A> {
 ///   took the chain is still alive: send again after a wait, until the
 ///   allow is extended.
 /// - refused for a hole in the chain: sent again the same way, but only
-///   until its waits add up to [giveUpOnHoleAfter], then reported as
-///   [HoleNotHealed]. The hole may be this process's own half-landed take.
+///   while its waits stay within [giveUpOnHoleAfter], then reported as
+///   [HoleNotHealed]. The hole is another entry whose bytes are lost, and
+///   it heals when that entry's writer sends them again: a send of the
+///   lost bytes themselves heals, and is never refused for a hole.
 /// - refused for any other reason: reported as [TakeRefused], and not sent
 ///   again.
 ///
@@ -306,9 +308,9 @@ final class DriverUnitTakeLoop<A, O extends Object> {
   final void Function(TakeLoopProblem problem) onProblem;
 
   /// How long one take or outcome refused for a hole in its chain is sent
-  /// again, counted in the waits between sends that followed a hole. A
-  /// hole heals only when someone resends the missing bytes, which may
-  /// never happen.
+  /// again, counted in the waits between sends that followed a hole: no
+  /// wait takes the total past it. A hole heals only when someone resends
+  /// the missing bytes, which may never happen.
   final Duration giveUpOnHoleAfter;
 
   /// Chains not yet closed, by decision. A chain is dropped as it closes,
@@ -562,7 +564,7 @@ final class DriverUnitTakeLoop<A, O extends Object> {
         case NotTip():
           return;
         case WriteRefused(refusal: RefusedHole(:final entry)):
-          if (atHole >= giveUpOnHoleAfter) {
+          if (atHole + delay > giveUpOnHoleAfter) {
             return onProblem(HoleNotHealed(decision, entry, atHole));
           }
           atHole += delay;
@@ -663,7 +665,7 @@ final class DriverUnitTakeLoop<A, O extends Object> {
         case Written() || AlreadyRecorded() || NotTip():
           return;
         case WriteRefused(refusal: RefusedHole(entry: final hole)):
-          if (atHole >= giveUpOnHoleAfter) {
+          if (atHole + delay > giveUpOnHoleAfter) {
             return onProblem(HoleNotHealed(take, hole, atHole));
           }
           atHole += delay;

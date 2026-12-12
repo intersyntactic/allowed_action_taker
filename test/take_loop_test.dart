@@ -434,6 +434,38 @@ void main() {
     );
 
     test(
+      'a hole is given up before a wait that would pass the limit',
+      () async {
+        var sends = 0;
+        late ObjectId d;
+        final t = start(
+          'web-1',
+          write: (kind, body, {previous}) async {
+            if (kind != takeKind) {
+              return writer.write(kind, body, previous: previous);
+            }
+            sends++;
+            return WriteResult.refused(RefusedHole(d));
+          },
+          // A wait of 1s fits; the next, 2s, would reach 3s.
+          giveUpOnHoleAfter: const Duration(milliseconds: 1500),
+        );
+        d = await record(decisionKind, 'allow web write:post');
+        await eventually(() async => t.problems.isNotEmpty, 'a problem');
+        await settle();
+        expect(sends, 2);
+        expect(
+          t.problems.single,
+          isA<HoleNotHealed>().having(
+            (p) => p.waited,
+            'waited',
+            const Duration(seconds: 1),
+          ),
+        );
+      },
+    );
+
+    test(
       'refused while the unit\'s taking process is alive: sent again',
       () async {
         var sends = 0;
@@ -585,7 +617,8 @@ void main() {
           t.problems.single,
           isA<HoleNotHealed>()
               .having((p) => p.previous, 'previous', take)
-              .having((p) => p.hole, 'hole', take),
+              .having((p) => p.hole, 'hole', take)
+              .having((p) => p.waited, 'waited', const Duration(seconds: 3)),
         );
       },
     );
